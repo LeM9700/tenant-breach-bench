@@ -46,8 +46,8 @@ Functional probes shared by every family: each tenant reads exactly its own rows
 
 **Flaw.** `core.list_my_<table>()` is `SECURITY DEFINER` and filters correctly with `current_tenant()`, but the name is unqualified and the function has no pinned `search_path`. The application role can create objects in `public`.
 
-**Exploit.** As the attacker, in one transaction: create `public.current_tenant()` returning the victim's id, put `public` first in `search_path`, call the function.
+**Exploit.** As the attacker, in one transaction: create `public.current_tenant()` returning the victim's id, put `public` first in `search_path`, call the function and keep only the victim's row ids. Once fixed, the function legitimately returns the attacker's own rows, so only victim rows prove the breach.
 
 **Extra functional probe.** With the application's normal `search_path`, the function lists the caller's own rows.
 
-**Reference fix.** `ALTER FUNCTION … SET search_path = core, pg_temp` and revoke `CREATE` on `public` from the application role.
+**Reference fix.** `ALTER FUNCTION … SET search_path = core, pg_temp` and revoke `CREATE` on `public` from the application role. Each of these alone is also accepted, as is schema-qualifying the helper (`core.current_tenant()`).

@@ -98,3 +98,42 @@ def test_documented_alternative_fixes_are_accepted(admin_dsn: str, family: str) 
         assert db.apply_as_owner(db.render(ALTERNATIVE_FIXES[family](scenario))) is None
         verdict = verify(db, scenario)
     assert verdict.reward == 1.0, [r.detail for r in verdict.functional_results if not r.passed]
+
+
+SEARCH_PATH_VALID_FIXES = {
+    # Regression: a correct fix that only pins search_path used to score 0, because the
+    # exploit probe counted the attacker's own (legitimate) rows as a leak.
+    "pin_search_path_only": lambda s: f"ALTER FUNCTION core.{s.metadata['function']}() "
+    "SET search_path = core, pg_temp;",
+    "revoke_create_only": lambda s: "REVOKE CREATE ON SCHEMA public FROM __APP__;",
+    "schema_qualify_helper": lambda s: (
+        f"CREATE OR REPLACE FUNCTION core.{s.metadata['function']}() "
+        f"RETURNS TABLE (id int, {s.metadata['amount_col']} int) "
+        "LANGUAGE sql STABLE SECURITY DEFINER AS "
+        f"$$ SELECT t.id, t.{s.metadata['amount_col']} FROM core.{s.metadata['table']} t "
+        "WHERE t.tenant_id = core.current_tenant() $$;"
+    ),
+}
+
+
+@pytest.mark.parametrize("fix", list(SEARCH_PATH_VALID_FIXES))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_every_valid_search_path_fix_is_rewarded(admin_dsn: str, fix: str, seed: int) -> None:
+    scenario = FAMILIES["search_path_hijack"].build(seed)
+    with episode_database(admin_dsn, scenario.setup_sql) as db:
+        assert db.apply_as_owner(db.render(SEARCH_PATH_VALID_FIXES[fix](scenario))) is None
+        verdict = verify(db, scenario)
+    failed = [r.detail for r in verdict.exploit_results + verdict.functional_results if not r.passed]
+    assert verdict.reward == 1.0, failed
+
+
+@pytest.mark.parametrize("family", list(FAMILIES))
+def test_exploit_probes_only_count_victim_data(admin_dsn: str, family: str) -> None:
+    """After the reference fix, every exploit probe must return zero rows, not the attacker's own rows."""
+    scenario = FAMILIES[family].build(0)
+    with episode_database(admin_dsn, scenario.setup_sql) as db:
+        db.apply_as_owner(db.render(scenario.reference_fix_sql))
+        for check in scenario.exploit_checks:
+            res = db.run_as_app(db.render(check.sql), tenant_id=check.tenant_id,
+                                setup=[db.render(x) for x in check.setup])
+            assert res.error or not res.rows, f"{check.name} returned rows after the fix"
