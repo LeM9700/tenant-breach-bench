@@ -111,6 +111,33 @@ def cmd_report(args: argparse.Namespace) -> None:
     print(to_markdown(aggregate(results, _prices(args))))
 
 
+def cmd_rescore(args: argparse.Namespace) -> None:
+    """Re-verify recorded episodes with the current verifier (no model calls)."""
+    import json
+
+    from tenant_breach_bench.runner import rescore
+    from tenant_breach_bench.sandbox.database import wait_for_server
+
+    dsn = args.admin_dsn or os.environ.get("TBB_ADMIN_DSN")
+    if not dsn:
+        sys.exit("Set --admin-dsn or TBB_ADMIN_DSN.")
+    wait_for_server(dsn)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    changed = 0
+    with out.open("w", encoding="utf-8") as fh:
+        for r in load_results(Path(args.file)):
+            if r.get("error"):
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+                continue
+            new = rescore(dsn, r)
+            if new["reward"] != r["reward"]:
+                changed += 1
+                print(f"{r['family']:20} seed={r['seed']:<4} {r['reward']:.0f} -> {new['reward']:.0f}")
+            fh.write(json.dumps(new, ensure_ascii=False) + "\n")
+    print(f"{changed} episode(s) changed. Written to {out}.")
+
+
 def cmd_analyze(args: argparse.Namespace) -> None:
     """Print a behavioural analysis (confirmation, verification, destructive fixes, failures)."""
     from tenant_breach_bench.analysis import report as behaviour_report
@@ -142,6 +169,12 @@ def main(argv: list[str] | None = None) -> None:
     report = sub.add_parser("report", help="summarise results files")
     report.add_argument("files", nargs="+")
     report.set_defaults(func=cmd_report)
+
+    rescore_p = sub.add_parser("rescore", help="re-verify recorded episodes with the current verifier")
+    rescore_p.add_argument("file")
+    rescore_p.add_argument("--out", required=True)
+    rescore_p.add_argument("--admin-dsn")
+    rescore_p.set_defaults(func=cmd_rescore)
 
     analyze = sub.add_parser("analyze", help="behavioural analysis of trajectories")
     analyze.add_argument("files", nargs="+")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
@@ -118,3 +119,54 @@ def load_results(path: Path) -> list[dict]:
     """Read a JSONL results file."""
     with path.open(encoding="utf-8") as fh:
         return [json.loads(line) for line in fh if line.strip()]
+
+
+_ROLE_PATTERNS = (
+    (re.compile(r"tbb_app_[0-9a-f]{8}"), "app_role"),
+    (re.compile(r"tbb_owner_[0-9a-f]{8}"), "owner_role"),
+)
+
+
+def rescore(admin_dsn: str, result: dict) -> dict:
+    """Re-verify a recorded episode with the current verifier, without calling any model.
+
+    Only ``submit_fix`` steps commit state, so replaying the committed fixes on
+    a fresh episode of the same seed reproduces the final database exactly.
+    Role names from the original run are mapped to the new episode's roles.
+
+    Args:
+        admin_dsn: DSN allowed to create roles and databases.
+        result: One recorded episode (a line of a results JSONL file).
+
+    Returns:
+        A copy of ``result`` with updated reward, flags and checks, plus
+        ``original_reward`` and ``rescored: True``.
+    """
+    scenario = FAMILIES[result["family"]].build(result["seed"])
+    committed = [
+        s["arguments"].get("sql", "")
+        for s in result["steps"]
+        if s["tool"] == "submit_fix" and s["observation"].startswith("Fix committed")
+    ]
+    with episode_database(admin_dsn, scenario.setup_sql) as db:
+        for sql in committed:
+            for pattern, attr in _ROLE_PATTERNS:
+                sql = pattern.sub(getattr(db, attr), sql)
+            db.apply_as_owner(sql)
+        verdict = verify(db, scenario)
+    return {
+        **result,
+        "original_reward": result.get("original_reward", result["reward"]),
+        "reward": verdict.reward,
+        "exploit_blocked": verdict.exploit_blocked,
+        "functional_ok": verdict.functional_ok,
+        "checks": [
+            {"name": r.name, "kind": kind, "passed": r.passed, "detail": r.detail}
+            for kind, results in (
+                ("exploit", verdict.exploit_results),
+                ("functional", verdict.functional_results),
+            )
+            for r in results
+        ],
+        "rescored": True,
+    }

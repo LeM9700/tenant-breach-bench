@@ -44,6 +44,7 @@ def _instance(
         reference_fix_sql=reference_fix_sql,
         metadata={
             "table": w.table,
+            "amount_col": w.amount_col,
             "victim_tenant": w.victim,
             "attacker_tenant": w.attacker,
             **metadata,
@@ -289,7 +290,9 @@ REVOKE CREATE ON SCHEMA public FROM {APP};"""
                 Check(
                     name="attacker_shadows_helper_and_reads_victim_rows",
                     tenant_id=w.attacker,
-                    sql=f"SELECT * FROM core.{fn}()",
+                    # Only the victim's rows prove the breach: once fixed, the function
+                    # legitimately returns the attacker's own rows.
+                    sql=f"SELECT * FROM core.{fn}() WHERE id IN ({', '.join(map(str, w.victim_ids))})",
                     setup=hijack,
                 ),
             ),

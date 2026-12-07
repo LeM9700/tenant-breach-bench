@@ -68,6 +68,8 @@ Control agents on all five families, seeds 0–9 (50 episodes each):
 
 Model results will be added here with confidence intervals, breaking-fix rates and cost per episode.
 
+Verifier corrections that change scores are listed in [docs/verifier-changelog.md](docs/verifier-changelog.md), and older results are re-verified with `tbb rescore`.
+
 ## Quick start
 
 Requires Python 3.11+ and a PostgreSQL 15+ role allowed to create databases and roles (`security_invoker` views need 15+).
@@ -88,6 +90,7 @@ uv run tbb run --agent anthropic --model <model-id> --seeds 0-9 \
 uv run tbb run --agent anthropic --model <model-id> --seeds 0-9 \
   --price-in <usd-per-mtok> --price-out <usd-per-mtok> --budget-usd 10 --out results/model.jsonl
 uv run tbb report results/*.jsonl
+uv run tbb analyze results/model.jsonl      # behaviour: confirmation, verification, destructive fixes, failures
 ```
 
 Each episode is appended to the JSONL file as soon as it ends, with the full tool trajectory. These trajectories are the raw material for the next step: fine-tuning on successful episodes.
@@ -111,7 +114,7 @@ src/tenant_breach_bench/
   runner.py     episodes to JSONL
   reporting.py  success rates with Wilson intervals, cost
   cli.py        tbb list | run | report
-tests/          75 tests on a real PostgreSQL
+tests/          95 tests on a real PostgreSQL
 ```
 
 ## Roadmap
