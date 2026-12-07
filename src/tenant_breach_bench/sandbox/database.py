@@ -8,7 +8,9 @@ dropped on exit, even when the episode fails.
 
 from __future__ import annotations
 
+import logging
 import secrets
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -21,6 +23,35 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from tenant_breach_bench.scenarios.base import APP, OWNER
 
 STATEMENT_TIMEOUT_MS = 5_000
+
+logger = logging.getLogger(__name__)
+
+
+def wait_for_server(admin_dsn: str, *, timeout_s: float = 60.0, interval_s: float = 1.0) -> None:
+    """Block until PostgreSQL accepts connections and answers a query.
+
+    A freshly started container restarts once during initialisation, so a
+    single successful connection is not enough: we require ``SELECT 1``.
+
+    Args:
+        admin_dsn: DSN to probe.
+        timeout_s: Maximum time to wait.
+        interval_s: Delay between attempts.
+
+    Raises:
+        TimeoutError: If the server is still unavailable after ``timeout_s``.
+    """
+    deadline = time.monotonic() + timeout_s
+    last_error = ""
+    while time.monotonic() < deadline:
+        try:
+            with psycopg.connect(admin_dsn, connect_timeout=3) as conn:
+                conn.execute("SELECT 1")
+            return
+        except psycopg.Error as exc:
+            last_error = _error_text(exc)
+            time.sleep(interval_s)
+    raise TimeoutError(f"PostgreSQL not ready after {timeout_s:.0f}s: {last_error}")
 
 
 @dataclass(frozen=True)
@@ -234,4 +265,8 @@ def episode_database(admin_dsn: str, setup_sql: str) -> Iterator[EpisodeDatabase
         db.create(setup_sql)
         yield db
     finally:
-        db.drop()
+        # Cleanup must never hide the error that interrupted the episode.
+        try:
+            db.drop()
+        except psycopg.Error as exc:
+            logger.warning("could not drop episode %s: %s", db.db_name, _error_text(exc))

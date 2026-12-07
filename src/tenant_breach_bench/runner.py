@@ -9,7 +9,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from tenant_breach_bench.agents.base import Agent
-from tenant_breach_bench.domain.models import EpisodeResult
+from tenant_breach_bench.domain.models import EpisodeResult, FatalAgentError
 from tenant_breach_bench.environment import Episode, Limits
 from tenant_breach_bench.sandbox.database import episode_database
 from tenant_breach_bench.scenarios import FAMILIES
@@ -42,6 +42,8 @@ def run_episode(admin_dsn: str, agent: Agent, family: str, seed: int, limits: Li
         try:
             usage = agent.run(episode)
             usage_in, usage_out = usage.input_tokens, usage.output_tokens
+        except FatalAgentError:
+            raise  # billing or auth: every following episode would fail the same way
         except Exception as exc:  # noqa: BLE001 - one failed episode must not stop a run
             error = f"{type(exc).__name__}: {exc}"
         verdict = verify(db, scenario)
@@ -61,6 +63,14 @@ def run_episode(admin_dsn: str, agent: Agent, family: str, seed: int, limits: Li
         duration_s=round(time.monotonic() - started, 2),
         error=error,
         final_message=episode.summary,
+        checks=[
+            {"name": r.name, "kind": kind, "passed": r.passed, "detail": r.detail}
+            for kind, results in (
+                ("exploit", verdict.exploit_results),
+                ("functional", verdict.functional_results),
+            )
+            for r in results
+        ],
     )
 
 

@@ -120,3 +120,12 @@ class EpisodeResult:
     duration_s: float = 0.0
     error: str | None = None
     final_message: str = ""
+    #: Verifier probe outcomes at the end of the episode: {"name", "kind", "passed", "detail"}.
+    checks: list[dict[str, Any]] = field(default_factory=list)
+
+
+class FatalAgentError(RuntimeError):
+    """An error that makes every following episode meaningless (billing, auth).
+
+    The runner stops the suite and does not record the interrupted episode.
+    """

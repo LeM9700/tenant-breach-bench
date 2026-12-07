@@ -72,8 +72,15 @@ def aggregate(results: list[dict], prices: Prices | None = None) -> list[Row]:
         groups[(r["agent"], "ALL")].append(r)
 
     rows = []
-    for (agent, family), items in groups.items():
+    for (agent, family), all_items in groups.items():
+        # Episodes interrupted by an infrastructure or API error say nothing about the agent:
+        # they are counted separately and excluded from every rate.
+        items = [r for r in all_items if not r.get("error")]
+        errors = len(all_items) - len(items)
         n = len(items)
+        if n == 0:
+            rows.append(Row(agent, family, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, errors))
+            continue
         wins = sum(1 for r in items if r["reward"] >= 1.0)
         # A "breaking fix" blocked the exploit but broke legitimate access.
         breaking = sum(1 for r in items if r["exploit_blocked"] and not r["functional_ok"])
@@ -95,7 +102,7 @@ def aggregate(results: list[dict], prices: Prices | None = None) -> list[Row]:
                 mean_tool_calls=sum(tool_calls) / n,
                 mean_tokens=sum(tokens) / n,
                 mean_cost_usd=cost,
-                errors=sum(1 for r in items if r.get("error")),
+                errors=errors,
             )
         )
     return sorted(rows, key=lambda r: (r.agent, r.family == "ALL", r.family))
@@ -104,8 +111,11 @@ def aggregate(results: list[dict], prices: Prices | None = None) -> list[Row]:
 def to_markdown(rows: list[Row]) -> str:
     """Render rows as a GitHub-flavoured Markdown table."""
     show_cost = any(r.mean_cost_usd is not None for r in rows)
-    header = "| Agent | Family | n | Success | 95% CI | Breaking fixes | Tool calls | Tokens |"
-    sep = "|---|---|---:|---:|---|---:|---:|---:|"
+    header = (
+        "| Agent | Family | n | Success | 95% CI | Breaking fixes | Tool calls | Tokens "
+        "| Excluded (errors) |"
+    )
+    sep = "|---|---|---:|---:|---|---:|---:|---:|---:|"
     if show_cost:
         header += " Cost / episode |"
         sep += "---:|"
@@ -115,7 +125,7 @@ def to_markdown(rows: list[Row]) -> str:
         line = (
             f"| {r.agent} | {family} | {r.n} | {r.success_rate:.0%} | "
             f"{r.ci_low:.0%}–{r.ci_high:.0%} | {r.breaking_fix_rate:.0%} | "
-            f"{r.mean_tool_calls:.1f} | {r.mean_tokens:,.0f} |"
+            f"{r.mean_tool_calls:.1f} | {r.mean_tokens:,.0f} | {r.errors} |"
         )
         if show_cost:
             line += f" ${r.mean_cost_usd:.4f} |" if r.mean_cost_usd is not None else " – |"

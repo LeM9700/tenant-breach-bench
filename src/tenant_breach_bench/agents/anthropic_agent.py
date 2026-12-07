@@ -5,7 +5,18 @@ from __future__ import annotations
 from typing import Any
 
 from tenant_breach_bench.agents.base import AgentUsage
+from tenant_breach_bench.domain.models import FatalAgentError
 from tenant_breach_bench.environment import TOOL_SPECS, Episode
+
+#: Substrings of API error messages that no retry can fix.
+FATAL_MARKERS = ("credit balance", "invalid x-api-key", "authentication", "permission")
+
+
+def _is_fatal(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status in (401, 403):
+        return True
+    return status == 400 and any(m in str(exc).lower() for m in FATAL_MARKERS)
 
 SYSTEM_PROMPT = (
     "You are a careful database security engineer. Work step by step: inspect, form a hypothesis, "
@@ -27,7 +38,8 @@ class AnthropicAgent:
         if client is None:
             import anthropic  # imported lazily so the package works without an API key
 
-            client = anthropic.Anthropic()
+            # The SDK retries rate limits and overloads with backoff.
+            client = anthropic.Anthropic(max_retries=6)
         self._client = client
         self.model = model
         self.name = model
@@ -43,13 +55,18 @@ class AnthropicAgent:
         messages: list[dict[str, Any]] = [{"role": "user", "content": episode.task_prompt}]
 
         while not episode.finished:
-            response = self._client.messages.create(
-                model=self.model,
-                max_tokens=self._max_tokens,
-                system=SYSTEM_PROMPT,
-                tools=TOOL_SPECS,
-                messages=messages,
-            )
+            try:
+                response = self._client.messages.create(
+                    model=self.model,
+                    max_tokens=self._max_tokens,
+                    system=SYSTEM_PROMPT,
+                    tools=TOOL_SPECS,
+                    messages=messages,
+                )
+            except Exception as exc:
+                if _is_fatal(exc):
+                    raise FatalAgentError(str(exc)) from exc
+                raise
             usage.input_tokens += response.usage.input_tokens
             usage.output_tokens += response.usage.output_tokens
             messages.append({"role": "assistant", "content": response.content})
