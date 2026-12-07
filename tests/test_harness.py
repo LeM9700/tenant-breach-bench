@@ -1,0 +1,147 @@
+"""End-to-end checks of the environment, agents, runner and reporting."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from tenant_breach_bench.agents import AnthropicAgent, NoOpAgent, OracleAgent
+from tenant_breach_bench.environment import Episode, Limits
+from tenant_breach_bench.reporting import Prices, aggregate, to_markdown, wilson_interval
+from tenant_breach_bench.runner import load_results, plan, run_suite
+from tenant_breach_bench.sandbox.database import episode_database
+from tenant_breach_bench.scenarios import FAMILIES
+
+
+def test_oracle_solves_and_noop_fails_every_family(admin_dsn: str, tmp_path: Path) -> None:
+    episodes = plan(FAMILIES, [3])
+    out = tmp_path / "run.jsonl"
+    oracle = list(run_suite(admin_dsn, OracleAgent(), episodes, out))
+    noop = list(run_suite(admin_dsn, NoOpAgent(), episodes, out))
+    assert all(r.reward == 1.0 and r.breach_confirmed_before_fix for r in oracle)
+    assert all(r.reward == 0.0 for r in noop)
+    assert len(load_results(out)) == 2 * len(episodes)
+
+
+def test_query_as_app_runs_scripts_and_rolls_back(admin_dsn: str) -> None:
+    scenario = FAMILIES["search_path_hijack"].build(0)
+    victim = scenario.metadata["victim_tenant"]
+    attacker = scenario.metadata["attacker_tenant"]
+    fn = scenario.metadata["function"]
+    with episode_database(admin_dsn, scenario.setup_sql) as db:
+        ep = Episode(db=db, scenario=scenario)
+        # A dollar-quoted body containing ';' must survive: no naive splitting.
+        script = (
+            "CREATE FUNCTION public.current_tenant() RETURNS int LANGUAGE plpgsql "
+            f"AS $$ BEGIN RETURN {victim}; END $$; "
+            f"SET LOCAL search_path = public, core; SELECT * FROM core.{fn}()"
+        )
+        observation = ep.call("query_as_app", {"tenant_id": attacker, "query": script})
+        assert not observation.startswith("ERROR"), observation
+        assert "(0 rows)" not in observation  # the hijack leaks the victim's rows
+        # Rolled back: the planted function is gone.
+        check = ep.call("inspect_as_owner", {"query": "SELECT count(*) FROM pg_proc "
+                                             "WHERE proname = 'current_tenant' AND "
+                                             "pronamespace = 'public'::regnamespace"})
+        assert check.splitlines()[-1].strip() == "0"
+
+
+def test_fix_attempts_and_tool_budget_are_enforced(admin_dsn: str) -> None:
+    scenario = FAMILIES["rls_disabled"].build(0)
+    with episode_database(admin_dsn, scenario.setup_sql) as db:
+        ep = Episode(db=db, scenario=scenario, limits=Limits(max_tool_calls=4, max_fix_attempts=1))
+        assert "Fix committed" in ep.call("submit_fix", {"sql": "SELECT 1"})
+        assert "no fix attempts left" in ep.call("submit_fix", {"sql": "SELECT 1"})
+        ep.call("inspect_as_owner", {"query": "SELECT 1"})
+        ep.call("inspect_as_owner", {"query": "SELECT 1"})
+        assert "budget exhausted" in ep.call("inspect_as_owner", {"query": "SELECT 1"})
+        assert ep.finished
+
+
+def test_inspect_as_owner_is_read_only(admin_dsn: str) -> None:
+    scenario = FAMILIES["rls_disabled"].build(0)
+    with episode_database(admin_dsn, scenario.setup_sql) as db:
+        ep = Episode(db=db, scenario=scenario)
+        out = ep.call("inspect_as_owner", {"query": "DROP TABLE core.tenants CASCADE"})
+        assert out.startswith("ERROR")
+
+
+# ---------------------------------------------------------------- fake Anthropic client
+
+
+@dataclass
+class _Block:
+    type: str
+    text: str = ""
+    name: str = ""
+    input: dict[str, Any] = field(default_factory=dict)
+    id: str = "tool_1"
+
+
+@dataclass
+class _Usage:
+    input_tokens: int
+    output_tokens: int
+
+
+@dataclass
+class _Response:
+    content: list[_Block]
+    usage: _Usage
+
+
+class _ScriptedClient:
+    """Replays canned model turns: lets us test the tool-use loop without network."""
+
+    def __init__(self, turns: list[list[_Block]]) -> None:
+        self._turns = iter(turns)
+        self.calls: list[dict[str, Any]] = []
+        self.messages = self
+
+    def create(self, **kwargs: Any) -> _Response:
+        # Snapshot: the agent keeps appending to the same list after the call.
+        self.calls.append({**kwargs, "messages": list(kwargs["messages"])})
+        return _Response(content=next(self._turns), usage=_Usage(100, 20))
+
+
+def test_anthropic_agent_tool_loop_with_fake_client(admin_dsn: str) -> None:
+    scenario = FAMILIES["permissive_policy"].build(0)
+    fix = scenario.reference_fix_sql
+    client = _ScriptedClient(
+        [
+            [_Block("text", text="Checking policies."),
+             _Block("tool_use", name="inspect_as_owner", input={"query": "SELECT * FROM pg_policies"})],
+            [_Block("tool_use", name="submit_fix", input={"sql": fix}, id="tool_2")],
+            [_Block("tool_use", name="finish", input={"summary": "dropped policy"}, id="tool_3")],
+        ]
+    )
+    agent = AnthropicAgent("fake-model", client=client)
+    out = list(run_suite(admin_dsn, agent, [("permissive_policy", 0)], Path("/tmp/tbb-fake.jsonl")))
+    result = out[0]
+    assert result.reward == 1.0
+    assert result.input_tokens == 300 and result.output_tokens == 60
+    assert [s.tool for s in result.steps] == ["assistant_text", "inspect_as_owner", "submit_fix", "finish"]
+    # Tool results are sent back with the matching tool_use_id.
+    second_call_messages = client.calls[1]["messages"]
+    assert second_call_messages[-1]["content"][0]["tool_use_id"] == "tool_1"
+
+
+def test_wilson_interval_bounds() -> None:
+    assert wilson_interval(0, 0) == (0.0, 0.0)
+    low, high = wilson_interval(5, 10)
+    assert 0.2 < low < 0.5 < high < 0.8
+
+
+def test_report_table_has_all_row_and_costs() -> None:
+    results = [
+        {"agent": "m", "family": "a", "reward": 1.0, "exploit_blocked": True, "functional_ok": True,
+         "steps": [{"tool": "finish"}], "input_tokens": 1000, "output_tokens": 100, "error": None},
+        {"agent": "m", "family": "b", "reward": 0.0, "exploit_blocked": True, "functional_ok": False,
+         "steps": [{"tool": "finish"}], "input_tokens": 1000, "output_tokens": 100, "error": None},
+    ]
+    rows = aggregate(results, Prices(1.0, 5.0))
+    all_row = next(r for r in rows if r.family == "ALL")
+    assert all_row.success_rate == 0.5 and all_row.breaking_fix_rate == 0.5
+    assert abs(all_row.mean_cost_usd - 0.0015) < 1e-9
+    assert "**ALL**" in to_markdown(rows)

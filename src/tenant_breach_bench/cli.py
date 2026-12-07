@@ -1,0 +1,137 @@
+"""Command line interface: ``tbb list``, ``tbb run``, ``tbb report``."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from tenant_breach_bench.environment import Limits
+from tenant_breach_bench.reporting import Prices, aggregate, to_markdown
+from tenant_breach_bench.runner import load_results, plan, run_suite
+from tenant_breach_bench.scenarios import FAMILIES
+
+
+def _parse_seeds(spec: str) -> list[int]:
+    """Parse ``"0-9"``, ``"3"`` or ``"1,4,7"`` into a list of seeds."""
+    seeds: list[int] = []
+    for part in spec.split(","):
+        if "-" in part:
+            start, end = (int(x) for x in part.split("-", 1))
+            seeds.extend(range(start, end + 1))
+        elif part.strip():
+            seeds.append(int(part))
+    return seeds
+
+
+def _build_agent(args: argparse.Namespace):
+    from tenant_breach_bench.agents import AnthropicAgent, NoOpAgent, OracleAgent
+
+    if args.agent == "oracle":
+        return OracleAgent()
+    if args.agent == "noop":
+        return NoOpAgent()
+    if not args.model:
+        sys.exit("--model is required with --agent anthropic")
+    return AnthropicAgent(args.model)
+
+
+def _prices(args: argparse.Namespace) -> Prices | None:
+    if args.price_in is None or args.price_out is None:
+        return None
+    return Prices(args.price_in, args.price_out)
+
+
+def cmd_list(_: argparse.Namespace) -> None:
+    """Print the available scenario families."""
+    for name, family in FAMILIES.items():
+        print(f"{name:20} {family.description}")
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    """Run a suite of episodes and print a summary."""
+    families = list(FAMILIES) if args.families == "all" else args.families.split(",")
+    unknown = [f for f in families if f not in FAMILIES]
+    if unknown:
+        sys.exit(f"Unknown families: {unknown}. See `tbb list`.")
+    episodes = plan(families, _parse_seeds(args.seeds))
+    limits = Limits(max_tool_calls=args.max_tool_calls, max_fix_attempts=args.max_fix_attempts)
+    prices = _prices(args)
+
+    n_seeds = len(episodes) // len(families)
+    print(f"{len(episodes)} episode(s): {len(families)} family(ies) x {n_seeds} seed(s)")
+    print(f"agent={args.agent} model={args.model or '-'} max_tool_calls={limits.max_tool_calls}")
+    if args.dry_run:
+        if prices:
+            # Rough upper bound: every call re-sends a growing context of ~3k tokens on average.
+            worst = prices.cost(limits.max_tool_calls * 3_000, limits.max_tool_calls * 400)
+            print(f"Worst case ~${worst:.3f} per episode, ~${worst * len(episodes):.2f} total.")
+        print("Dry run: nothing executed.")
+        return
+
+    dsn = args.admin_dsn or os.environ.get("TBB_ADMIN_DSN")
+    if not dsn:
+        sys.exit("Set --admin-dsn or TBB_ADMIN_DSN (a PostgreSQL 15+ role with CREATEDB and CREATEROLE).")
+
+    def over_budget(done) -> bool:
+        if not (prices and args.budget_usd):
+            return False
+        spent = sum(prices.cost(r.input_tokens, r.output_tokens) for r in done)
+        if spent >= args.budget_usd:
+            print(f"Budget reached (${spent:.2f} >= ${args.budget_usd:.2f}), stopping.")
+            return True
+        return False
+
+    agent = _build_agent(args)
+    out = Path(args.out)
+    for r in run_suite(dsn, agent, episodes, out, limits=limits, should_stop=over_budget):
+        mark = "PASS" if r.reward >= 1.0 else "fail"
+        print(
+            f"[{mark}] {r.family:20} seed={r.seed:<4} fixes={r.fix_attempts} "
+            f"steps={len(r.steps):<3} {r.duration_s:>6.1f}s" + (f"  error={r.error}" if r.error else "")
+        )
+    print()
+    print(to_markdown(aggregate(load_results(out), prices)))
+
+
+def cmd_report(args: argparse.Namespace) -> None:
+    """Print a Markdown table for one or more results files."""
+    results = [r for path in args.files for r in load_results(Path(path))]
+    print(to_markdown(aggregate(results, _prices(args))))
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Entry point of the ``tbb`` command."""
+    parser = argparse.ArgumentParser(prog="tbb", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("list", help="list scenario families").set_defaults(func=cmd_list)
+
+    run = sub.add_parser("run", help="run episodes")
+    run.add_argument("--agent", choices=["anthropic", "oracle", "noop"], default="anthropic")
+    run.add_argument("--model", help="Anthropic model id, required with --agent anthropic")
+    run.add_argument("--families", default="all", help="comma-separated, or 'all'")
+    run.add_argument("--seeds", default="0-4", help="for example 0-9 or 1,4,7")
+    run.add_argument("--out", default="results/run.jsonl")
+    run.add_argument("--admin-dsn")
+    run.add_argument("--max-tool-calls", type=int, default=30)
+    run.add_argument("--max-fix-attempts", type=int, default=3)
+    run.add_argument("--dry-run", action="store_true", help="print the plan and cost bound only")
+    run.add_argument("--budget-usd", type=float, help="stop once this spend is reached")
+    run.set_defaults(func=cmd_run)
+
+    report = sub.add_parser("report", help="summarise results files")
+    report.add_argument("files", nargs="+")
+    report.set_defaults(func=cmd_report)
+
+    for p in (run, report):
+        p.add_argument("--price-in", type=float, help="USD per million input tokens")
+        p.add_argument("--price-out", type=float, help="USD per million output tokens")
+
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

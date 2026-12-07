@@ -196,11 +196,16 @@ class EpisodeDatabase:
                     for stmt in setup:
                         conn.execute(stmt)
                     cur = conn.execute(statement, tuple(params) or None)
-                    if cur.description is None:
-                        return QueryResult(columns=(), rows=())
-                    columns = tuple(d.name for d in cur.description)
-                    rows = tuple(tuple(r) for r in cur.fetchmany(max_rows))
-                    return QueryResult(columns=columns, rows=rows)
+                    # A script may hold several statements: keep the last result set with rows.
+                    last: QueryResult = QueryResult(columns=(), rows=())
+                    while True:
+                        if cur.description is not None:
+                            last = QueryResult(
+                                columns=tuple(d.name for d in cur.description),
+                                rows=tuple(tuple(r) for r in cur.fetchmany(max_rows)),
+                            )
+                        if not cur.nextset():
+                            return last
                 finally:
                     conn.rollback()
         except psycopg.Error as exc:
