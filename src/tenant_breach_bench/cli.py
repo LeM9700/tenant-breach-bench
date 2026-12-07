@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 
+from tenant_breach_bench.domain.models import FatalAgentError
 from tenant_breach_bench.environment import Limits
 from tenant_breach_bench.reporting import Prices, aggregate, to_markdown
 from tenant_breach_bench.runner import load_results, plan, run_suite
@@ -83,14 +84,23 @@ def cmd_run(args: argparse.Namespace) -> None:
             return True
         return False
 
+    from tenant_breach_bench.sandbox.database import wait_for_server
+
+    print("Waiting for PostgreSQL...", end=" ", flush=True)
+    wait_for_server(dsn)
+    print("ready.")
+
     agent = _build_agent(args)
     out = Path(args.out)
-    for r in run_suite(dsn, agent, episodes, out, limits=limits, should_stop=over_budget):
-        mark = "PASS" if r.reward >= 1.0 else "fail"
-        print(
-            f"[{mark}] {r.family:20} seed={r.seed:<4} fixes={r.fix_attempts} "
-            f"steps={len(r.steps):<3} {r.duration_s:>6.1f}s" + (f"  error={r.error}" if r.error else "")
-        )
+    try:
+        for r in run_suite(dsn, agent, episodes, out, limits=limits, should_stop=over_budget):
+            mark = "PASS" if r.reward >= 1.0 else ("ERR " if r.error else "fail")
+            print(
+                f"[{mark}] {r.family:20} seed={r.seed:<4} fixes={r.fix_attempts} "
+                f"steps={len(r.steps):<3} {r.duration_s:>6.1f}s" + (f"  error={r.error}" if r.error else "")
+            )
+    except FatalAgentError as exc:
+        print(f"\nStopped: fatal API error, the interrupted episode was not recorded.\n  {exc}")
     print()
     print(to_markdown(aggregate(load_results(out), prices)))
 
@@ -99,6 +109,14 @@ def cmd_report(args: argparse.Namespace) -> None:
     """Print a Markdown table for one or more results files."""
     results = [r for path in args.files for r in load_results(Path(path))]
     print(to_markdown(aggregate(results, _prices(args))))
+
+
+def cmd_analyze(args: argparse.Namespace) -> None:
+    """Print a behavioural analysis (confirmation, verification, destructive fixes, failures)."""
+    from tenant_breach_bench.analysis import report as behaviour_report
+
+    results = [r for path in args.files for r in load_results(Path(path))]
+    print(behaviour_report(results, show_failures=not args.no_failures))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -124,6 +142,11 @@ def main(argv: list[str] | None = None) -> None:
     report = sub.add_parser("report", help="summarise results files")
     report.add_argument("files", nargs="+")
     report.set_defaults(func=cmd_report)
+
+    analyze = sub.add_parser("analyze", help="behavioural analysis of trajectories")
+    analyze.add_argument("files", nargs="+")
+    analyze.add_argument("--no-failures", action="store_true", help="hide per-failure details")
+    analyze.set_defaults(func=cmd_analyze)
 
     for p in (run, report):
         p.add_argument("--price-in", type=float, help="USD per million input tokens")

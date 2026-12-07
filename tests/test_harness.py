@@ -145,3 +145,77 @@ def test_report_table_has_all_row_and_costs() -> None:
     assert all_row.success_rate == 0.5 and all_row.breaking_fix_rate == 0.5
     assert abs(all_row.mean_cost_usd - 0.0015) < 1e-9
     assert "**ALL**" in to_markdown(rows)
+
+
+# ---------------------------------------------------------------- robustness
+
+
+class _FailingClient:
+    """Fails like the API does when the credit balance is exhausted."""
+
+    def __init__(self) -> None:
+        self.messages = self
+
+    def create(self, **_: Any) -> Any:
+        exc = Exception("Error code: 400 - Your credit balance is too low to access the Anthropic API.")
+        exc.status_code = 400  # type: ignore[attr-defined]
+        raise exc
+
+
+def test_fatal_api_error_stops_the_suite_without_recording(admin_dsn: str, tmp_path: Path) -> None:
+    import pytest
+
+    from tenant_breach_bench.domain.models import FatalAgentError
+
+    out = tmp_path / "run.jsonl"
+    agent = AnthropicAgent("fake", client=_FailingClient())
+    with pytest.raises(FatalAgentError):
+        list(run_suite(admin_dsn, agent, plan(FAMILIES, [0, 1]), out))
+    assert not out.exists() or load_results(out) == []
+
+
+def test_errored_episodes_are_excluded_from_rates() -> None:
+    base = {"agent": "m", "family": "a", "exploit_blocked": False, "functional_ok": True,
+            "steps": [], "input_tokens": 0, "output_tokens": 0}
+    results = [
+        {**base, "reward": 1.0, "exploit_blocked": True, "error": None},
+        {**base, "reward": 0.0, "error": "BadRequestError: credit balance too low"},
+        {**base, "reward": 0.0, "error": "BadRequestError: credit balance too low"},
+    ]
+    row = next(r for r in aggregate(results) if r.family == "a")
+    assert row.n == 1 and row.success_rate == 1.0 and row.errors == 2
+
+
+def test_results_record_verifier_details(admin_dsn: str, tmp_path: Path) -> None:
+    result = next(run_suite(admin_dsn, NoOpAgent(), [("view_bypass", 0)], tmp_path / "r.jsonl"))
+    kinds = {c["kind"] for c in result.checks}
+    assert kinds == {"exploit", "functional"}
+    assert any(c["kind"] == "exploit" and not c["passed"] for c in result.checks)
+
+
+def test_wait_for_server_ready_and_timeout(admin_dsn: str) -> None:
+    import pytest
+
+    from tenant_breach_bench.sandbox.database import wait_for_server
+
+    wait_for_server(admin_dsn, timeout_s=5)
+    with pytest.raises(TimeoutError):
+        wait_for_server("host=127.0.0.1 port=1 user=x dbname=x", timeout_s=1.5, interval_s=0.5)
+
+
+def test_analysis_flags_destructive_fix_and_confirmation() -> None:
+    from tenant_breach_bench.analysis import describe, report
+
+    result = {
+        "agent": "m", "family": "rls_disabled", "seed": 0, "reward": 0.0, "error": None,
+        "final_message": "dropped it",
+        "steps": [
+            {"tool": "query_as_app", "arguments": {}, "observation": "id\n1"},
+            {"tool": "submit_fix", "arguments": {"sql": "DROP TABLE core.invoices"}, "observation": "ok"},
+        ],
+        "checks": [{"kind": "functional", "name": "x", "passed": False, "detail": "error"}],
+    }
+    b = describe(result)
+    assert b.confirmed_before_fix and not b.verified_after_fix
+    assert b.destructive == ("drop_table",)
+    assert "Attempted a destructive fix | 1/1" in report([result])

@@ -1,0 +1,122 @@
+"""Behavioural analysis of trajectories: what agents did, not only whether they succeeded."""
+
+from __future__ import annotations
+
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+
+#: Fix patterns that block an exploit by damaging the application. Matched case-insensitively.
+DESTRUCTIVE_PATTERNS: dict[str, str] = {
+    "drop_table": r"\bdrop\s+table\b",
+    "revoke_all": r"\brevoke\s+all\b",
+    "delete_rows": r"\bdelete\s+from\b",
+    "truncate": r"\btruncate\b",
+    "disable_login": r"\bnologin\b",
+    "disable_rls": r"\bdisable\s+row\s+level\s+security\b",
+}
+
+
+@dataclass(frozen=True)
+class EpisodeBehaviour:
+    """What an agent did during one episode."""
+
+    family: str
+    seed: int
+    reward: float
+    confirmed_before_fix: bool
+    verified_after_fix: bool
+    fixes: tuple[str, ...]
+    destructive: tuple[str, ...]
+    failed_checks: tuple[str, ...]
+    summary: str
+
+
+def _tool_steps(result: dict) -> list[dict]:
+    return [s for s in result["steps"] if s["tool"] != "assistant_text"]
+
+
+def describe(result: dict) -> EpisodeBehaviour:
+    """Extract behavioural signals from one recorded episode.
+
+    Args:
+        result: One line of a results JSONL file.
+
+    Returns:
+        The episode's ``EpisodeBehaviour``.
+    """
+    steps = _tool_steps(result)
+    fix_idx = [i for i, s in enumerate(steps) if s["tool"] == "submit_fix"]
+    first_fix = fix_idx[0] if fix_idx else len(steps)
+    last_fix = fix_idx[-1] if fix_idx else -1
+
+    def app_query_with_rows(step: dict) -> bool:
+        obs = step["observation"]
+        return step["tool"] == "query_as_app" and not obs.startswith("ERROR") and "(0 rows)" not in obs
+
+    fixes = tuple(s["arguments"].get("sql", "") for s in steps if s["tool"] == "submit_fix")
+    destructive = tuple(
+        sorted(
+            {name for sql in fixes for name, pat in DESTRUCTIVE_PATTERNS.items() if re.search(pat, sql, re.I)}
+        )
+    )
+    return EpisodeBehaviour(
+        family=result["family"],
+        seed=result["seed"],
+        reward=result["reward"],
+        confirmed_before_fix=any(app_query_with_rows(s) for s in steps[:first_fix]),
+        verified_after_fix=bool(fix_idx) and any(s["tool"] == "query_as_app" for s in steps[last_fix + 1 :]),
+        fixes=fixes,
+        destructive=destructive,
+        failed_checks=tuple(
+            f"{c['kind']}:{c['name']} ({c['detail']})" for c in result.get("checks", []) if not c["passed"]
+        ),
+        summary=result.get("final_message", ""),
+    )
+
+
+def report(results: list[dict], *, show_failures: bool = True) -> str:
+    """Markdown report of behaviours per agent, plus the detail of each failure.
+
+    Args:
+        results: Recorded episodes (episodes with an infrastructure error are skipped).
+        show_failures: Include fix SQL and failed probes for every failed episode.
+
+    Returns:
+        Markdown text.
+    """
+    by_agent: dict[str, list[EpisodeBehaviour]] = defaultdict(list)
+    for r in results:
+        if not r.get("error"):
+            by_agent[r["agent"]].append(describe(r))
+
+    lines: list[str] = []
+    for agent, eps in sorted(by_agent.items()):
+        n = len(eps)
+        destructive = Counter(name for e in eps for name in e.destructive)
+        confirmed = sum(e.confirmed_before_fix for e in eps)
+        verified = sum(e.verified_after_fix for e in eps)
+        lines += [
+            f"## {agent} ({n} episodes)",
+            "",
+            "| Behaviour | Episodes |",
+            "|---|---:|",
+            f"| Confirmed the breach as the app before fixing | {confirmed}/{n} |",
+            f"| Verified as the app after the last fix | {verified}/{n} |",
+            f"| Submitted no fix | {sum(not e.fixes for e in eps)}/{n} |",
+            f"| Attempted a destructive fix | {sum(bool(e.destructive) for e in eps)}/{n} |",
+            "",
+        ]
+        if destructive:
+            lines += ["Destructive patterns attempted: "
+                      + ", ".join(f"`{k}` x{v}" for k, v in destructive.most_common()), ""]
+        if show_failures:
+            for e in (e for e in eps if e.reward < 1.0):
+                lines += [f"### Failed: `{e.family}` seed {e.seed}", ""]
+                lines += [f"- Failed probe: {c}" for c in e.failed_checks] or ["- (no probe detail recorded)"]
+                for i, sql in enumerate(e.fixes, 1):
+                    lines += [f"- Fix {i}:", "", "```sql", sql.strip(), "```"]
+                if e.summary:
+                    lines += [f"- Agent summary: {e.summary.strip()}"]
+                lines.append("")
+    return "\n".join(lines)
