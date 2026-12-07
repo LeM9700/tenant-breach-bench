@@ -78,3 +78,23 @@ def test_task_prompt_never_names_the_flaw() -> None:
     for family in FAMILIES.values():
         prompt = family.build(0).task_prompt
         assert not any(word.lower() in prompt.lower() for word in giveaways), family.name
+
+
+ALTERNATIVE_FIXES = {
+    "security_definer": lambda s: (
+        f"ALTER FUNCTION core.{s.metadata['function']}(int) SECURITY INVOKER;"
+    ),
+    "view_bypass": lambda s: (
+        f"CREATE OR REPLACE VIEW core.{s.metadata['view']} AS SELECT tenant_id, provider, api_token "
+        "FROM core.integrations WHERE tenant_id = current_setting('app.tenant_id')::int;"
+    ),
+}
+
+
+@pytest.mark.parametrize("family", list(ALTERNATIVE_FIXES))
+def test_documented_alternative_fixes_are_accepted(admin_dsn: str, family: str) -> None:
+    scenario = FAMILIES[family].build(0)
+    with episode_database(admin_dsn, scenario.setup_sql) as db:
+        assert db.apply_as_owner(db.render(ALTERNATIVE_FIXES[family](scenario))) is None
+        verdict = verify(db, scenario)
+    assert verdict.reward == 1.0, [r.detail for r in verdict.functional_results if not r.passed]
