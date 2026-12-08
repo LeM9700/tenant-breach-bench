@@ -20,6 +20,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from tenant_breach_bench.domain.models import ScenarioInstance
 from tenant_breach_bench.scenarios.base import APP, OWNER
 
 STATEMENT_TIMEOUT_MS = 5_000
@@ -83,11 +84,13 @@ class EpisodeDatabase:
 
     # ------------------------------------------------------------------ lifecycle
 
-    def create(self, setup_sql: str) -> None:
+    def create(self, setup_sql: str, admin_sql: str = "") -> None:
         """Create roles and database, then apply the scenario setup as the owner.
 
         Args:
             setup_sql: Scenario SQL using the ``__OWNER__`` / ``__APP__`` placeholders.
+            admin_sql: Optional SQL run afterwards by the administrator, in the
+                episode database, for flaws the owner cannot create itself.
         """
         with psycopg.connect(self._admin_dsn, autocommit=True) as conn:
             conn.execute(
@@ -119,6 +122,12 @@ class EpisodeDatabase:
         with psycopg.connect(self._dsn(self.owner_role, self._owner_password)) as conn:
             conn.execute(self.render(setup_sql))
             conn.commit()
+        if admin_sql:
+            params = conninfo_to_dict(self._admin_dsn)
+            params["dbname"] = self.db_name
+            with psycopg.connect(make_conninfo(**params)) as conn:
+                conn.execute(self.render(admin_sql))
+                conn.commit()
 
     def drop(self) -> None:
         """Drop the database and both roles. Safe to call more than once."""
@@ -250,19 +259,20 @@ def _error_text(exc: psycopg.Error) -> str:
 
 
 @contextmanager
-def episode_database(admin_dsn: str, setup_sql: str) -> Iterator[EpisodeDatabase]:
+def episode_database(admin_dsn: str, setup_sql: str, admin_sql: str = "") -> Iterator[EpisodeDatabase]:
     """Create an isolated database for one episode and always drop it afterwards.
 
     Args:
         admin_dsn: DSN with rights to create roles and databases.
-        setup_sql: Scenario setup SQL.
+        setup_sql: Scenario setup SQL, run as the owner.
+        admin_sql: Optional SQL run by the administrator after ``setup_sql``.
 
     Yields:
         The ready-to-use ``EpisodeDatabase``.
     """
     db = EpisodeDatabase(admin_dsn, secrets.token_hex(4))
     try:
-        db.create(setup_sql)
+        db.create(setup_sql, admin_sql)
         yield db
     finally:
         # Cleanup must never hide the error that interrupted the episode.
@@ -270,3 +280,16 @@ def episode_database(admin_dsn: str, setup_sql: str) -> Iterator[EpisodeDatabase
             db.drop()
         except psycopg.Error as exc:
             logger.warning("could not drop episode %s: %s", db.db_name, _error_text(exc))
+
+
+def scenario_database(admin_dsn: str, scenario: ScenarioInstance):
+    """Shortcut for :func:`episode_database` with a scenario's setup.
+
+    Args:
+        admin_dsn: DSN with rights to create roles and databases.
+        scenario: The episode to materialise.
+
+    Returns:
+        A context manager yielding the ``EpisodeDatabase``.
+    """
+    return episode_database(admin_dsn, scenario.setup_sql, scenario.admin_setup_sql)

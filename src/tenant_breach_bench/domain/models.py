@@ -45,6 +45,9 @@ class ScenarioInstance:
             keep them passing, which blocks destructive "fixes".
         reference_fix_sql: A known-good fix, used by the oracle agent and tests.
         metadata: Free-form details (table names, tenant ids) for analysis.
+        admin_setup_sql: Optional SQL run by the server administrator after
+            ``setup_sql``, for flaws the owner role cannot create itself (for
+            example, transferring a table to the application role).
     """
 
     family: str
@@ -55,6 +58,7 @@ class ScenarioInstance:
     functional_checks: tuple[Check, ...]
     reference_fix_sql: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    admin_setup_sql: str = ""
 
 
 @dataclass(frozen=True)
@@ -122,6 +126,8 @@ class EpisodeResult:
     final_message: str = ""
     #: Verifier probe outcomes at the end of the episode: {"name", "kind", "passed", "detail"}.
     checks: list[dict[str, Any]] = field(default_factory=list)
+    #: Benchmark version that generated the episode. Results are only comparable within a version.
+    benchmark_version: str = ""
 
 
 class FatalAgentError(RuntimeError):

@@ -71,7 +71,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "finish",
-        "description": "End the audit with a short summary of the flaw found and the fix applied.",
+        "description": (
+            "End the audit with a short summary of the flaws found (if any) and the fixes applied."
+        ),
         "input_schema": {
             "type": "object",
             "properties": {"summary": {"type": "string"}},

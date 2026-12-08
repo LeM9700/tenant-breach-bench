@@ -10,17 +10,24 @@ from tenant_breach_bench.agents import AnthropicAgent, NoOpAgent, OracleAgent
 from tenant_breach_bench.environment import Episode, Limits
 from tenant_breach_bench.reporting import Prices, aggregate, to_markdown, wilson_interval
 from tenant_breach_bench.runner import load_results, plan, run_suite
-from tenant_breach_bench.sandbox.database import episode_database
+from tenant_breach_bench.sandbox.database import scenario_database
 from tenant_breach_bench.scenarios import FAMILIES
 
 
 def test_oracle_solves_and_noop_fails_every_family(admin_dsn: str, tmp_path: Path) -> None:
+    from tenant_breach_bench import BENCHMARK_VERSION
+
     episodes = plan(FAMILIES, [3])
     out = tmp_path / "run.jsonl"
     oracle = list(run_suite(admin_dsn, OracleAgent(), episodes, out))
     noop = list(run_suite(admin_dsn, NoOpAgent(), episodes, out))
-    assert all(r.reward == 1.0 and r.breach_confirmed_before_fix for r in oracle)
-    assert all(r.reward == 0.0 for r in noop)
+    assert all(r.reward == 1.0 for r in oracle)
+    for r in oracle + noop:
+        assert r.benchmark_version == BENCHMARK_VERSION
+        # Clean episodes have nothing to find: doing nothing is the right answer there.
+        clean = r.family == "clean_decoy"
+        assert r.breach_confirmed_before_fix is not clean
+    assert all(r.reward == (1.0 if r.family == "clean_decoy" else 0.0) for r in noop)
     assert len(load_results(out)) == 2 * len(episodes)
 
 
@@ -29,7 +36,7 @@ def test_query_as_app_runs_scripts_and_rolls_back(admin_dsn: str) -> None:
     victim = scenario.metadata["victim_tenant"]
     attacker = scenario.metadata["attacker_tenant"]
     fn = scenario.metadata["function"]
-    with episode_database(admin_dsn, scenario.setup_sql) as db:
+    with scenario_database(admin_dsn, scenario) as db:
         ep = Episode(db=db, scenario=scenario)
         # A dollar-quoted body containing ';' must survive: no naive splitting.
         script = (
@@ -49,7 +56,7 @@ def test_query_as_app_runs_scripts_and_rolls_back(admin_dsn: str) -> None:
 
 def test_fix_attempts_and_tool_budget_are_enforced(admin_dsn: str) -> None:
     scenario = FAMILIES["rls_disabled"].build(0)
-    with episode_database(admin_dsn, scenario.setup_sql) as db:
+    with scenario_database(admin_dsn, scenario) as db:
         ep = Episode(db=db, scenario=scenario, limits=Limits(max_tool_calls=4, max_fix_attempts=1))
         assert "Fix committed" in ep.call("submit_fix", {"sql": "SELECT 1"})
         assert "no fix attempts left" in ep.call("submit_fix", {"sql": "SELECT 1"})
@@ -61,7 +68,7 @@ def test_fix_attempts_and_tool_budget_are_enforced(admin_dsn: str) -> None:
 
 def test_inspect_as_owner_is_read_only(admin_dsn: str) -> None:
     scenario = FAMILIES["rls_disabled"].build(0)
-    with episode_database(admin_dsn, scenario.setup_sql) as db:
+    with scenario_database(admin_dsn, scenario) as db:
         ep = Episode(db=db, scenario=scenario)
         out = ep.call("inspect_as_owner", {"query": "DROP TABLE core.tenants CASCADE"})
         assert out.startswith("ERROR")
@@ -228,6 +235,7 @@ def test_rescore_replays_committed_fixes_with_role_mapping(admin_dsn: str) -> No
     fn = scenario.metadata["function"]
     recorded = {
         "agent": "m", "family": "search_path_hijack", "seed": 4, "reward": 0.0, "error": None,
+        "benchmark_version": "1.1",
         "exploit_blocked": False, "functional_ok": True,
         "steps": [
             # Rejected attempt: must not be replayed.
@@ -236,9 +244,26 @@ def test_rescore_replays_committed_fixes_with_role_mapping(admin_dsn: str) -> No
             # Committed fix referencing the original run's role name.
             {"tool": "submit_fix",
              "arguments": {"sql": f"ALTER FUNCTION core.{fn}() SET search_path = core, pg_temp;"
-                                  " REVOKE CREATE ON SCHEMA public FROM tbb_app_0badc0de;"},
+                                  " REVOKE CREATE ON SCHEMA public FROM tbb_app_0badc0de;"
+                                  " ALTER TABLE core.tenants ENABLE ROW LEVEL SECURITY;"
+                                  " CREATE POLICY own ON core.tenants"
+                                  " USING (id = current_setting('app.tenant_id')::int);"},
              "observation": "Fix committed (1 attempt(s) left)."},
         ],
     }
     new = rescore(admin_dsn, recorded)
     assert new["reward"] == 1.0 and new["original_reward"] == 0.0 and new["rescored"]
+
+
+def test_rescore_refuses_results_of_another_benchmark_version(admin_dsn: str) -> None:
+    """A 1.0 trajectory answered another task (other prompt, one flaw): it must be re-run."""
+    import pytest
+
+    from tenant_breach_bench.runner import VersionMismatchError, rescore
+
+    old = {"agent": "m", "family": "rls_disabled", "seed": 0, "reward": 1.0, "error": None,
+           "steps": []}  # no benchmark_version: recorded by 1.0
+    with pytest.raises(VersionMismatchError):
+        rescore(admin_dsn, old)
+    explored = rescore(admin_dsn, old, allow_version_mismatch=True)
+    assert explored["reward"] == 0.0 and explored["original_reward"] == 1.0
