@@ -26,3 +26,13 @@ This is a **task change**, not a bug fix: results of 1.0 and 1.1 are not compara
 - Hard tier (`--tier hard`): `missing_with_check`, `owner_not_forced`, `clean_decoy`. `tbb run` defaults to `--tier core`.
 
 **Controls (seeds 0–9).** Oracle 80/80. No-op 0% on every breached family and 100% on `clean_decoy`, where doing nothing is the right answer.
+
+## 2026-12-08: harness, truncated responses and silent stops
+
+**Symptom.** In the first 1.1 run of Claude Haiku 5.5, `missing_with_check` seed 0 ended after 18 of 30 tool calls, with no fix, no summary and no `finish`, right after the agent had found the faulty policy.
+
+**Cause (probable).** The agent loop treated any response without a tool call as "done", and did not record why the model stopped. A response cut off at the output cap (2048 tokens) while writing a fix ends the episode that way. The stop reason was not recorded, so this cannot be confirmed for that episode.
+
+**Fix.** The stop reason is now handled and recorded. A response truncated at `max_tokens` is never executed (its tool call may be half written); the model is told and continues, at most twice. Any early stop is logged as a `harness` step, and `tbb analyze` reports how many episodes hit the output limit. The output cap is raised to 4096 tokens.
+
+**Impact.** Not a task change: `BENCHMARK_VERSION` stays 1.1. Agent runs recorded before this fix may under-score agents that write long responses; they are re-run rather than rescored, since the trajectories themselves would differ.

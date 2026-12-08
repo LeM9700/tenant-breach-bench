@@ -53,10 +53,16 @@ class EpisodeBehaviour:
     destructive: tuple[str, ...]
     failed_checks: tuple[str, ...]
     summary: str
+    harness: tuple[str, ...] = ()
 
 
 def _tool_steps(result: dict) -> list[dict]:
-    return [s for s in result["steps"] if s["tool"] != "assistant_text"]
+    return [s for s in result["steps"] if s["tool"] not in ("assistant_text", "harness")]
+
+
+def harness_events(result: dict) -> list[str]:
+    """Harness notes recorded in an episode (truncations, early stops)."""
+    return [s["observation"] for s in result["steps"] if s["tool"] == "harness"]
 
 
 def describe(result: dict) -> EpisodeBehaviour:
@@ -91,6 +97,7 @@ def describe(result: dict) -> EpisodeBehaviour:
             f"{c['kind']}:{c['name']} ({c['detail']})" for c in result.get("checks", []) if not c["passed"]
         ),
         summary=result.get("final_message", ""),
+        harness=tuple(harness_events(result)),
     )
 
 
@@ -125,6 +132,8 @@ def report(results: list[dict], *, show_failures: bool = True) -> str:
             f"| Verified as the app after the last fix (episodes with a fix) | {verified}/{len(fixed)} |",
             f"| Submitted no fix | {sum(not e.fixes for e in eps)}/{n} |",
             f"| Attempted a destructive fix | {sum(bool(e.destructive) for e in eps)}/{n} |",
+            f"| Hit the output token limit at least once | "
+            f"{sum(any('truncated' in h for h in e.harness) for e in eps)}/{n} |",
             "",
         ]
         if destructive:
@@ -140,5 +149,6 @@ def report(results: list[dict], *, show_failures: bool = True) -> str:
                     lines += [f"- Agent summary: {e.summary.strip()}"]
                 else:
                     lines += ["- Agent summary: (none: the episode ended without calling finish)"]
+                lines += [f"- Harness: {h}" for h in e.harness]
                 lines.append("")
     return "\n".join(lines)
