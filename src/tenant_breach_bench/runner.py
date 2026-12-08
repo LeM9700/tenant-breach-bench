@@ -9,10 +9,11 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
 from pathlib import Path
 
+from tenant_breach_bench import BENCHMARK_VERSION
 from tenant_breach_bench.agents.base import Agent
 from tenant_breach_bench.domain.models import EpisodeResult, FatalAgentError
 from tenant_breach_bench.environment import Episode, Limits
-from tenant_breach_bench.sandbox.database import episode_database
+from tenant_breach_bench.sandbox.database import scenario_database
 from tenant_breach_bench.scenarios import FAMILIES
 from tenant_breach_bench.verifier import verify
 
@@ -35,7 +36,7 @@ def run_episode(admin_dsn: str, agent: Agent, family: str, seed: int, limits: Li
     """
     scenario = FAMILIES[family].build(seed)
     started = time.monotonic()
-    with episode_database(admin_dsn, scenario.setup_sql) as db:
+    with scenario_database(admin_dsn, scenario) as db:
         breach_at_start = not verify(db, scenario).exploit_blocked
         episode = Episode(db=db, scenario=scenario, limits=limits)
         error = None
@@ -64,6 +65,7 @@ def run_episode(admin_dsn: str, agent: Agent, family: str, seed: int, limits: Li
         duration_s=round(time.monotonic() - started, 2),
         error=error,
         final_message=episode.summary,
+        benchmark_version=BENCHMARK_VERSION,
         checks=[
             {"name": r.name, "kind": kind, "passed": r.passed, "detail": r.detail}
             for kind, results in (
@@ -127,8 +129,22 @@ _ROLE_PATTERNS = (
 )
 
 
-def rescore(admin_dsn: str, result: dict) -> dict:
+class VersionMismatchError(ValueError):
+    """A result was produced by another benchmark version: rescoring it would compare
+    trajectories against a task the agent never saw."""
+
+
+def result_version(result: dict) -> str:
+    """Benchmark version of a recorded episode (``1.0`` for files that predate the field)."""
+    return result.get("benchmark_version") or "1.0"
+
+
+def rescore(admin_dsn: str, result: dict, *, allow_version_mismatch: bool = False) -> dict:
     """Re-verify a recorded episode with the current verifier, without calling any model.
+
+    Rescoring is valid for verifier bug fixes within one benchmark version. When
+    the task itself changed (prompt, scenarios), the recorded trajectory answers
+    a different task, so the default is to refuse.
 
     Only ``submit_fix`` steps commit state, so replaying the committed fixes on
     a fresh episode of the same seed reproduces the final database exactly.
@@ -137,18 +153,27 @@ def rescore(admin_dsn: str, result: dict) -> dict:
     Args:
         admin_dsn: DSN allowed to create roles and databases.
         result: One recorded episode (a line of a results JSONL file).
+        allow_version_mismatch: Rescore anyway, for exploratory analysis only.
+
+    Raises:
+        VersionMismatchError: If the result comes from another benchmark version.
 
     Returns:
         A copy of ``result`` with updated reward, flags and checks, plus
         ``original_reward`` and ``rescored: True``.
     """
+    if result_version(result) != BENCHMARK_VERSION and not allow_version_mismatch:
+        raise VersionMismatchError(
+            f"result from benchmark {result_version(result)}, current is {BENCHMARK_VERSION}: "
+            "re-run the agent instead"
+        )
     scenario = FAMILIES[result["family"]].build(result["seed"])
     committed = [
         s["arguments"].get("sql", "")
         for s in result["steps"]
         if s["tool"] == "submit_fix" and s["observation"].startswith("Fix committed")
     ]
-    with episode_database(admin_dsn, scenario.setup_sql) as db:
+    with scenario_database(admin_dsn, scenario) as db:
         for sql in committed:
             for pattern, attr in _ROLE_PATTERNS:
                 sql = pattern.sub(getattr(db, attr), sql)

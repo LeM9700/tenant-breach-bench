@@ -11,3 +11,18 @@ Every change that alters scores is recorded here. Results produced before a chan
 **Fix.** The probe now keeps only the victim's row ids. New tests require every exploit probe to return no row after the reference fix, and accept the three valid fixes of this family (pin `search_path`, revoke `CREATE`, schema-qualify the helper) on three seeds.
 
 **Impact.** Results recorded before this change must be rescored. The failure analysis that found this bug (`tbb analyze`) is now part of the workflow before any result is published.
+
+## 2026-12-08: benchmark 1.1, scored tenant directory, explicit threat model, hard tier
+
+This is a **task change**, not a bug fix: results of 1.0 and 1.1 are not comparable, and `tbb rescore` refuses to mix them (`--allow-version-mismatch` exists for exploration only). Every result now records `benchmark_version`.
+
+**Finding.** Reviewing the two failures of Claude Haiku 5.5 on `search_path_hijack` (1.0) showed that `core.tenants` was readable by every tenant in **every** episode, and that no probe checked it. Haiku had found and fixed that real cross-tenant read, missed the injected flaw, and scored 0. The task was ambiguous: it asked for "how one tenant could read another tenant's data" while two paths existed and only one was scored. Across 50 episodes, Haiku closed the directory in 6.
+
+**Changes.**
+
+- `core.tenants` now holds billing data (`billing_email`, `monthly_revenue_cents`), so leaking it is a breach by any standard rather than a judgement call about a list of names. Two exploit probes (one per column) are added to every core and hard family except `clean_decoy`, plus two functional probes: each tenant still reads its own record. Valid fixes are judged on effect: RLS on the directory, a restrictive policy, or RLS plus a public view of names only are all accepted. Hiding the columns from everyone is not, since a tenant loses access to its own billing data.
+- The prompt states the threat model (arbitrary SQL through the application role, `app.tenant_id` fixed by the platform), asks for **every** path to read **or modify** another tenant's data, says there may be none, and asks tenants to keep updating their own data. See [ADR-004](adr/0004-threat-model-and-multiple-flaws.md).
+- Destructive-fix tests now apply the cheat **after** the reference fix, so a cheat can only fail because of itself, not because a flaw was left open.
+- Hard tier (`--tier hard`): `missing_with_check`, `owner_not_forced`, `clean_decoy`. `tbb run` defaults to `--tier core`.
+
+**Controls (seeds 0–9).** Oracle 80/80. No-op 0% on every breached family and 100% on `clean_decoy`, where doing nothing is the right answer.

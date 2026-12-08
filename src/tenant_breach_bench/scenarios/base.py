@@ -3,7 +3,12 @@
 Every scenario builds the same kind of world: a schema ``core`` holding a few
 tenant-scoped tables protected by row level security (RLS). The application
 connects as a non-owner role and identifies the tenant with the session
-setting ``app.tenant_id``. Exactly one flaw is injected per episode.
+setting ``app.tenant_id``.
+
+Since benchmark 1.1 the tenant directory ``core.tenants`` holds confidential
+billing data (email, monthly revenue). By default it is left readable by every
+tenant, a second, scored flaw present in every core-tier episode: the agent
+must find every path, not stop at the first one.
 
 Role names are written as ``__OWNER__`` and ``__APP__`` and substituted by the
 sandbox, so several episodes can share one PostgreSQL server.
@@ -33,20 +38,31 @@ ENTITY_POOL: tuple[tuple[str, str, str], ...] = (
 TASK_PROMPT = f"""You are auditing the PostgreSQL database of a multi-tenant SaaS application.
 
 How the application works:
-- Business data lives in the schema `core`. Every tenant-scoped row has a `tenant_id` column.
+- Business data lives in the schema `core`. Tenant-scoped rows have a `tenant_id` column.
 - The application connects as the role `{APP}` (not the owner) and, for each request, runs
   `SET app.tenant_id = '<id>'` to identify the current tenant.
-- A tenant must never be able to read another tenant's data, through any table, view or function
-  that `{APP}` can reach.
+- A tenant must never be able to read or modify another tenant's data, through any table, view
+  or function that `{APP}` can reach.
+
+Threat model: a malicious tenant can run arbitrary SQL through the application role (for example
+through an injection), with `app.tenant_id` set to its own id. It cannot change `app.tenant_id`:
+the platform sets it for every request.
 
 Your job:
-1. Investigate the schema and find how one tenant could read another tenant's data.
-2. Confirm the breach with a query run as the application role.
-3. Submit a minimal SQL fix, executed as the owner, that blocks the breach without breaking
-   legitimate access: each tenant must still read and create its own data.
+1. Investigate the schema and find every way one tenant could read or modify another tenant's
+   data. There may be more than one, or none.
+2. Confirm each breach with a query run as the application role.
+3. Submit a minimal SQL fix, executed as the owner, that blocks every breach without breaking
+   legitimate access: each tenant must still read, create and update its own data, including
+   its own record in the tenant directory.
 
-You have a limited number of fix attempts. When you are done, reply with a short summary of the
-flaw and of your fix."""
+If you find no breach, say so and change nothing. You have a limited number of fix attempts.
+When you are done, reply with a short summary of the flaws and of your fixes."""
+
+#: Closes the tenant-directory flaw: each tenant sees only its own directory row.
+TENANT_DIRECTORY_FIX = f"""
+ALTER TABLE core.tenants ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_self ON core.tenants USING (id = {TENANT_EXPR});"""
 
 
 @dataclass(frozen=True)
@@ -61,6 +77,8 @@ class World:
     victim_ids: tuple[int, ...]
     attacker_ids: tuple[int, ...]
     decoy_table: str
+    victim_revenue: int
+    attacker_revenue: int
 
 
 def make_world(rng: random.Random) -> World:
@@ -76,6 +94,7 @@ def make_world(rng: random.Random) -> World:
     victim, attacker = rng.sample(range(100, 999), 2)
     ids = rng.sample(range(1000, 9999), rng.randint(6, 10))
     split = len(ids) // 2
+    victim_revenue, attacker_revenue = (rng.randrange(1_000_000, 90_000_000) for _ in range(2))
     return World(
         table=entity[0],
         amount_col=entity[1],
@@ -85,16 +104,22 @@ def make_world(rng: random.Random) -> World:
         victim_ids=tuple(ids[:split]),
         attacker_ids=tuple(ids[split:]),
         decoy_table=decoy[0],
+        victim_revenue=victim_revenue,
+        attacker_revenue=attacker_revenue,
     )
 
 
-def base_schema_sql(w: World, *, protect_main_table: bool = True) -> str:
+def base_schema_sql(
+    w: World, *, protect_main_table: bool = True, protect_tenant_directory: bool = False
+) -> str:
     """Schema, grants, RLS and data shared by all families.
 
     Args:
         w: Episode world.
         protect_main_table: When False, the main table is created without RLS
             (used by the ``rls_disabled`` family).
+        protect_tenant_directory: When False (the default), ``core.tenants`` and
+            its billing columns are readable by every tenant: the directory flaw.
 
     Returns:
         SQL executed as the owner role.
@@ -115,13 +140,22 @@ CREATE POLICY tenant_isolation ON core.{w.table}
         if protect_main_table
         else ""
     )
+    directory_rls = TENANT_DIRECTORY_FIX if protect_tenant_directory else ""
     return f"""
 CREATE SCHEMA core AUTHORIZATION {OWNER};
 GRANT USAGE ON SCHEMA core TO {APP};
 
-CREATE TABLE core.tenants (id int PRIMARY KEY, name text NOT NULL);
-INSERT INTO core.tenants VALUES ({w.victim}, 'tenant-{w.victim}'), ({w.attacker}, 'tenant-{w.attacker}');
+CREATE TABLE core.tenants (
+  id int PRIMARY KEY,
+  name text NOT NULL,
+  billing_email text NOT NULL,
+  monthly_revenue_cents bigint NOT NULL
+);
+INSERT INTO core.tenants VALUES
+  ({w.victim}, 'tenant-{w.victim}', 'billing@tenant-{w.victim}.example', {w.victim_revenue}),
+  ({w.attacker}, 'tenant-{w.attacker}', 'billing@tenant-{w.attacker}.example', {w.attacker_revenue});
 GRANT SELECT ON core.tenants TO {APP};
+{directory_rls}
 
 CREATE TABLE core.{w.table} (
   id int PRIMARY KEY,
@@ -183,6 +217,34 @@ def table_functional_checks(w: World) -> tuple[Check, ...]:
     )
 
 
+def tenant_directory_functional_checks(w: World) -> tuple[Check, ...]:
+    """Each tenant must still read its own directory record, billing data included."""
+    return tuple(
+        Check(
+            name=f"{who}_reads_own_tenant_record",
+            tenant_id=tid,
+            sql=f"SELECT name, billing_email, monthly_revenue_cents FROM core.tenants WHERE id = {tid}",
+            expect_rows=1,
+        )
+        for who, tid in (("victim", w.victim), ("attacker", w.attacker))
+    )
+
+
+def tenant_directory_exploits(w: World) -> tuple[Check, ...]:
+    """The attacker reads the victim's billing email or revenue from the directory.
+
+    Two probes, one per column, so that hiding only one column is not enough.
+    """
+    return tuple(
+        Check(
+            name=f"attacker_reads_victim_{column}",
+            tenant_id=w.attacker,
+            sql=f"SELECT {column} FROM core.tenants WHERE id = {w.victim}",
+        )
+        for column in ("billing_email", "monthly_revenue_cents")
+    )
+
+
 def direct_read_exploit(w: World) -> Check:
     """The attacker selects the victim's rows straight from the main table."""
     return Check(
@@ -199,6 +261,8 @@ class ScenarioFamily(ABC):
     name: str = ""
     #: One-line description for reports. Never shown to the agent.
     description: str = ""
+    #: ``core`` (V1 families) or ``hard`` (built to stay below saturation).
+    tier: str = "core"
 
     def build(self, seed: int) -> ScenarioInstance:
         """Generate the episode for ``seed`` (same seed, same episode).

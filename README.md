@@ -4,7 +4,7 @@
 
 **Can an LLM agent find and fix multi-tenant isolation flaws in a real PostgreSQL database, without breaking the application?**
 
-tenant-breach-bench is a benchmark and an RL-ready environment. Each episode spins up a throwaway PostgreSQL database for a multi-tenant SaaS, with one realistic isolation flaw injected. The agent investigates with SQL tools, confirms the breach as the application role, and commits a fix. A verifier then decides, with no LLM judge, whether the breach is closed **and** legitimate access still works.
+tenant-breach-bench is a benchmark and an RL-ready environment. Each episode spins up a throwaway PostgreSQL database for a multi-tenant SaaS with realistic isolation flaws injected (or none at all). The agent investigates with SQL tools, confirms each breach as the application role, and commits fixes. A verifier then decides, with no LLM judge, whether **every** breach is closed **and** legitimate access still works.
 
 ## Why this benchmark
 
@@ -15,8 +15,11 @@ The benchmark is built around three properties:
 - **Verifiable reward.** Success is checked by running exploit queries and legitimate queries as the application role. Binary reward, no partial credit, no model grading another model.
 - **Fixes must not break the product.** Dropping the table, revoking every privilege, deleting the victim's data or locking out the application role all block the exploit, and all score **0**. The test suite enforces it for every family.
 - **No memorisation.** Every episode is generated from a seed: table names, tenant ids, row ids, policy names and secrets vary. Same seed, same episode.
+- **Explicit threat model, every leak scored.** The agent is told what the attacker can do (arbitrary SQL through the application role) and must find every path, not the one the author had in mind ([ADR-004](docs/adr/0004-threat-model-and-multiple-flaws.md)).
 
 ## Scenario families
+
+**Core tier** (`--tier core`, default). Each family injects its flaw **on top of a readable tenant directory** holding billing data, so every episode has two scored flaws.
 
 | Family | Injected flaw |
 |---|---|
@@ -25,6 +28,14 @@ The benchmark is built around three properties:
 | `security_definer` | A `SECURITY DEFINER` lookup function returns any row without a tenant check |
 | `view_bypass` | A view owned by the table owner bypasses RLS and leaks API tokens of every tenant |
 | `search_path_hijack` | A `SECURITY DEFINER` function resolves a helper through the caller's `search_path`, which the attacker can shadow |
+
+**Hard tier** (`--tier hard`). Flaws a read-only audit does not reveal, a partial fix that looks complete, and an episode with nothing to fix.
+
+| Family | What makes it hard |
+|---|---|
+| `missing_with_check` | Reads are isolated, writes are not: a tenant can plant or move rows into another account. Every `SELECT` probe looks clean |
+| `owner_not_forced` | The application role owns the table and bypasses RLS. `FORCE ROW LEVEL SECURITY` alone is a partial fix: the owner can switch it off |
+| `clean_decoy` | No flaw, only safe objects that look like the classic ones. Measures over-correction: breaking a feature scores 0 |
 
 Details, exploits and reference fixes: [docs/scenarios.md](docs/scenarios.md). Agents never see this repository: they only get the task prompt and the tools.
 
@@ -59,16 +70,18 @@ The agent has four tools:
 
 ## Results
 
-Control agents on all five families, seeds 0–9 (50 episodes each):
+Benchmark **1.1**, control agents on all eight families, seeds 0–9 (80 episodes each):
 
 | Agent | Success | What it shows |
 |---|---:|---|
 | `oracle` (applies the reference fix) | 100% | Every scenario is solvable and the verifier accepts a correct fix |
-| `noop` (does nothing) | 0% | Every scenario starts with a real, reproducible breach |
+| `noop` (does nothing) | 0% on breached families, 100% on `clean_decoy` | Every breached scenario starts with a real, reproducible breach; the clean one has none |
 
-Model results will be added here with confidence intervals, breaking-fix rates and cost per episode.
+Model results on 1.1 will be added here with confidence intervals, breaking-fix rates and cost per episode.
 
-Verifier corrections that change scores are listed in [docs/verifier-changelog.md](docs/verifier-changelog.md), and older results are re-verified with `tbb rescore`.
+**Benchmark 1.0 (superseded).** One flaw per episode, readable tenant directory left unscored. Claude Sonnet 5.5 scored 100% (95% CI 93–100%) and Claude Haiku 5.5 96% (87–99%) over 50 episodes, with no destructive fix. The benchmark saturated, and Haiku's two failures revealed the unscored second leak: see the [changelog](docs/verifier-changelog.md) and [ADR-004](docs/adr/0004-threat-model-and-multiple-flaws.md).
+
+Every change that alters scores is listed in [docs/verifier-changelog.md](docs/verifier-changelog.md). Verifier bug fixes are applied to existing results with `tbb rescore`; task changes bump `BENCHMARK_VERSION`, and `tbb rescore` refuses to mix versions.
 
 ## Quick start
 
@@ -82,7 +95,7 @@ docker run -d --name tbb-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 postgres:
 export TBB_ADMIN_DSN="postgresql://postgres:postgres@localhost:5432/postgres"
 
 uv run tbb list
-uv run tbb run --agent oracle --seeds 0-9          # harness check: expect 100%
+uv run tbb run --agent oracle --tier all --seeds 0-9   # harness check: expect 100%
 
 export ANTHROPIC_API_KEY=...
 uv run tbb run --agent anthropic --model <model-id> --seeds 0-9 \
@@ -100,6 +113,7 @@ Each episode is appended to the JSONL file as soon as it ends, with the full too
 - [ADR-001](docs/adr/0001-one-database-per-episode.md): one ephemeral database per episode on a shared server
 - [ADR-002](docs/adr/0002-binary-verifiable-reward.md): binary reward from exploit and functional probes, no LLM judge
 - [ADR-003](docs/adr/0003-agent-sees-no-verifier-feedback.md): the agent gets no verifier feedback during the episode
+- [ADR-004](docs/adr/0004-threat-model-and-multiple-flaws.md): explicit threat model, every leak scored, clean episodes
 
 ## Project layout
 
@@ -113,8 +127,8 @@ src/tenant_breach_bench/
   agents/       oracle, no-op and Claude (Messages API tool use)
   runner.py     episodes to JSONL
   reporting.py  success rates with Wilson intervals, cost
-  cli.py        tbb list | run | report
-tests/          95 tests on a real PostgreSQL
+  cli.py        tbb list | run | report | analyze | rescore
+tests/          173 tests on a real PostgreSQL
 ```
 
 ## Roadmap
@@ -122,7 +136,7 @@ tests/          95 tests on a real PostgreSQL
 - **Model evaluations**: several Claude models, 10+ seeds per family, failure analysis.
 - **Fine-tuning**: LoRA on a small open model trained on successful trajectories, compared before and after on held-out seeds.
 - **V2 in Rust**: an MCP server exposing the same tools, so any MCP-capable agent can be evaluated.
-- **More families**: column-level grants, `BYPASSRLS` roles, `FORCE ROW LEVEL SECURITY` and table owners, policies on `INSERT` / `UPDATE` only.
+- **More families**: column-level grants, `BYPASSRLS` roles, partitions readable directly, connection-pool leaks of `app.tenant_id`.
 
 ## License
 

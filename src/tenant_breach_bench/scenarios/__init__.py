@@ -1,3 +1,3 @@
-from tenant_breach_bench.scenarios.families import FAMILIES
+from tenant_breach_bench.scenarios.families import FAMILIES, TIERS, families_in
 
-__all__ = ["FAMILIES"]
+__all__ = ["FAMILIES", "TIERS", "families_in"]

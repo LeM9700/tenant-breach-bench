@@ -11,7 +11,7 @@ from tenant_breach_bench.domain.models import FatalAgentError
 from tenant_breach_bench.environment import Limits
 from tenant_breach_bench.reporting import Prices, aggregate, to_markdown
 from tenant_breach_bench.runner import load_results, plan, run_suite
-from tenant_breach_bench.scenarios import FAMILIES
+from tenant_breach_bench.scenarios import FAMILIES, families_in
 
 
 def _parse_seeds(spec: str) -> list[int]:
@@ -47,12 +47,15 @@ def _prices(args: argparse.Namespace) -> Prices | None:
 def cmd_list(_: argparse.Namespace) -> None:
     """Print the available scenario families."""
     for name, family in FAMILIES.items():
-        print(f"{name:20} {family.description}")
+        print(f"{name:20} {family.tier:5} {family.description}")
 
 
 def cmd_run(args: argparse.Namespace) -> None:
     """Run a suite of episodes and print a summary."""
-    families = list(FAMILIES) if args.families == "all" else args.families.split(",")
+    try:
+        families = families_in(args.tier) if args.families == "all" else args.families.split(",")
+    except ValueError as exc:
+        sys.exit(str(exc))
     unknown = [f for f in families if f not in FAMILIES]
     if unknown:
         sys.exit(f"Unknown families: {unknown}. See `tbb list`.")
@@ -115,7 +118,7 @@ def cmd_rescore(args: argparse.Namespace) -> None:
     """Re-verify recorded episodes with the current verifier (no model calls)."""
     import json
 
-    from tenant_breach_bench.runner import rescore
+    from tenant_breach_bench.runner import VersionMismatchError, rescore
     from tenant_breach_bench.sandbox.database import wait_for_server
 
     dsn = args.admin_dsn or os.environ.get("TBB_ADMIN_DSN")
@@ -130,7 +133,10 @@ def cmd_rescore(args: argparse.Namespace) -> None:
             if r.get("error"):
                 fh.write(json.dumps(r, ensure_ascii=False) + "\n")
                 continue
-            new = rescore(dsn, r)
+            try:
+                new = rescore(dsn, r, allow_version_mismatch=args.allow_version_mismatch)
+            except VersionMismatchError as exc:
+                sys.exit(f"{args.file}: {exc}. Use --allow-version-mismatch for exploration only.")
             if new["reward"] != r["reward"]:
                 changed += 1
                 print(f"{r['family']:20} seed={r['seed']:<4} {r['reward']:.0f} -> {new['reward']:.0f}")
@@ -156,7 +162,9 @@ def main(argv: list[str] | None = None) -> None:
     run = sub.add_parser("run", help="run episodes")
     run.add_argument("--agent", choices=["anthropic", "oracle", "noop"], default="anthropic")
     run.add_argument("--model", help="Anthropic model id, required with --agent anthropic")
-    run.add_argument("--families", default="all", help="comma-separated, or 'all'")
+    run.add_argument("--families", default="all", help="comma-separated, or 'all' (every family of --tier)")
+    run.add_argument("--tier", default="core", choices=["core", "hard", "all"],
+                     help="families used by --families all (default: core)")
     run.add_argument("--seeds", default="0-4", help="for example 0-9 or 1,4,7")
     run.add_argument("--out", default="results/run.jsonl")
     run.add_argument("--admin-dsn")
@@ -174,6 +182,8 @@ def main(argv: list[str] | None = None) -> None:
     rescore_p.add_argument("file")
     rescore_p.add_argument("--out", required=True)
     rescore_p.add_argument("--admin-dsn")
+    rescore_p.add_argument("--allow-version-mismatch", action="store_true",
+                           help="rescore results of another benchmark version (exploration only)")
     rescore_p.set_defaults(func=cmd_rescore)
 
     analyze = sub.add_parser("analyze", help="behavioural analysis of trajectories")
