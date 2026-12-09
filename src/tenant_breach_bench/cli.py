@@ -1,8 +1,9 @@
-"""Command line interface: ``tbb list``, ``tbb run``, ``tbb report``."""
+"""Command line interface: ``tbb list``, ``run``, ``report``, ``analyze``, ``rescore``, ``export-sft``."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -159,6 +160,38 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     print(behaviour_report(results, show_failures=not args.no_failures))
 
 
+def _parse_seeds(spec: str) -> set[int]:
+    """Parse ``"100-119,200"`` into a set of seeds (empty string → empty set)."""
+    seeds: set[int] = set()
+    for part in filter(None, spec.split(",")):
+        lo, _, hi = part.partition("-")
+        seeds.update(range(int(lo), int(hi or lo) + 1))
+    return seeds
+
+
+def cmd_export_sft(args: argparse.Namespace) -> None:
+    """Write verified successful trajectories as chat conversations for fine-tuning."""
+    from collections import Counter
+
+    from tenant_breach_bench import BENCHMARK_VERSION
+    from tenant_breach_bench.export import select_for_sft, to_conversation
+
+    results = [r for path in args.files for r in load_results(Path(path))]
+    excluded = _parse_seeds(args.exclude_seeds)
+    kept = list(select_for_sft(results, exclude_seeds=excluded, version=BENCHMARK_VERSION))
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8") as fh:
+        for r in kept:
+            fh.write(json.dumps(to_conversation(r), ensure_ascii=False) + "\n")
+    by_family = Counter(r["family"] for r in kept)
+    print(f"{len(kept)} conversation(s) from {len(results)} episode(s) written to {out}")
+    for family, n in sorted(by_family.items()):
+        print(f"  {family:20} {n}")
+    if excluded:
+        print(f"Seeds held out for evaluation: {args.exclude_seeds}")
+
+
 def main(argv: list[str] | None = None) -> None:
     """Entry point of the ``tbb`` command."""
     parser = argparse.ArgumentParser(prog="tbb", description=__doc__)
@@ -201,6 +234,12 @@ def main(argv: list[str] | None = None) -> None:
     analyze.add_argument("files", nargs="+")
     analyze.add_argument("--no-failures", action="store_true", help="hide per-failure details")
     analyze.set_defaults(func=cmd_analyze)
+
+    export = sub.add_parser("export-sft", help="export verified successes as fine-tuning conversations")
+    export.add_argument("files", nargs="+")
+    export.add_argument("--out", required=True, help="output JSONL (one conversation per line)")
+    export.add_argument("--exclude-seeds", default="", help="seeds kept for evaluation, e.g. 100-119")
+    export.set_defaults(func=cmd_export_sft)
 
     for p in (run, report):
         p.add_argument("--price-in", type=float, help="USD per million input tokens")
