@@ -27,14 +27,21 @@ def _parse_seeds(spec: str) -> list[int]:
 
 
 def _build_agent(args: argparse.Namespace):
-    from tenant_breach_bench.agents import AnthropicAgent, NoOpAgent, OracleAgent
+    from tenant_breach_bench.agents import AnthropicAgent, NoOpAgent, OpenAICompatAgent, OracleAgent
 
     if args.agent == "oracle":
         return OracleAgent()
     if args.agent == "noop":
         return NoOpAgent()
     if not args.model:
-        sys.exit("--model is required with --agent anthropic")
+        sys.exit(f"--model is required with --agent {args.agent}")
+    if args.agent == "openai-compat":
+        return OpenAICompatAgent(
+            args.model,
+            base_url=args.base_url,
+            temperature=args.temperature,
+            api_key=os.environ.get("TBB_OPENAI_API_KEY"),
+        )
     return AnthropicAgent(args.model)
 
 
@@ -160,8 +167,12 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("list", help="list scenario families").set_defaults(func=cmd_list)
 
     run = sub.add_parser("run", help="run episodes")
-    run.add_argument("--agent", choices=["anthropic", "oracle", "noop"], default="anthropic")
-    run.add_argument("--model", help="Anthropic model id, required with --agent anthropic")
+    run.add_argument("--agent", choices=["anthropic", "openai-compat", "oracle", "noop"], default="anthropic")
+    run.add_argument("--model", help="model id, required with --agent anthropic or openai-compat")
+    run.add_argument("--base-url", default=os.environ.get("TBB_OPENAI_BASE_URL", "http://localhost:11434/v1"),
+                     help="OpenAI-compatible endpoint for --agent openai-compat (default: local Ollama)")
+    run.add_argument("--temperature", type=float, default=0.0,
+                     help="sampling temperature for --agent openai-compat (default 0)")
     run.add_argument("--families", default="all", help="comma-separated, or 'all' (every family of --tier)")
     run.add_argument("--tier", default="core", choices=["core", "hard", "all"],
                      help="families used by --families all (default: core)")
