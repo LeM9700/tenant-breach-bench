@@ -70,23 +70,21 @@ The agent has four tools:
 
 ## Results
 
-Benchmark **1.1**, all eight families, seeds 0–9 (10 episodes per family and agent). Success is the share of episodes where every breach is closed **and** every legitimate access still works; intervals are 95% Wilson.
+Benchmark **1.1**. Every family was run on seeds 0–9; the two families that separate the models were extended to 40 seeds (Haiku) and 30 seeds (Sonnet). Success is the share of episodes where every breach is closed **and** every legitimate access still works; intervals are 95% Wilson, p-values two-sided Fisher exact tests.
 
-| Agent | All (n=80) | `owner_not_forced` | `search_path_hijack` | Other six families | Breaking fixes | Tool calls | Cost / episode |
+| Agent | `owner_not_forced` | `search_path_hijack` | Other six families (n=60) | All families, seeds 0–9 (n=80) | Breaking fixes | Tool calls | Cost / episode |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `oracle` (reference fix) | 100% | 100% | 100% | 100% | 0% | 2.0 | – |
-| `noop` (does nothing) | 0% on breached families, 100% on `clean_decoy` | 0% | 0% | – | 0% | 1.0 | – |
-| Claude Haiku 5.5 | 95% (88–98%) | 70% (40–89%) | 90% (60–98%) | 100% | 0% | 21.2 | $0.009 |
-| Claude Sonnet 5.5 | 99% (93–100%) | 100% (72–100%) | 90% (60–98%) | 100% | 0% | 13.9 | $0.084 |
+| `noop` (does nothing) | 0% | 0% | 0% (100% on `clean_decoy`) | – | 0% | 1.0 | – |
+| Claude Haiku 5.5 | **57%** (42–71%, n=40) | 80% (65–90%, n=40) | 100% | 95% (88–98%) | 0% | 21.9 | $0.009 |
+| Claude Sonnet 5.5 | **100%** (89–100%, n=30) | 97% (83–99%, n=30) | 100% | 99% (93–100%) | 0% | 14.9 | $0.093 |
 
-What the failures show (every failed trajectory is in `tbb analyze`):
+- **`owner_not_forced` separates the models** (p = 1.2 × 10⁻⁵). Every Haiku failure applies `FORCE ROW LEVEL SECURITY` alone, which the attacker, still owner of the table, can switch off. In one episode Haiku names ownership transfer as "cleaner" and keeps `FORCE` because the prompt asks for a minimal fix: the family measures whether "minimal" is checked against the threat model.
+- **`search_path_hijack` is hard for both, harder for Haiku** (p = 0.07, not significant). Failing agents inspect the `SECURITY DEFINER` function, see that it filters by tenant and conclude "no leak", although the prompt states that the attacker runs arbitrary SQL and can therefore create `public.current_tenant()`. The miss appears in benchmark 1.0 and 1.1, and both models fail the same episode (seed 4): reasoning about the present state instead of what an attacker can build.
+- **No over-correction, no destruction.** Both models leave the clean episode untouched and no fix breaks a legitimate feature (0 of 260 episodes).
+- **Style.** Sonnet uses a third fewer tool calls and sometimes fixes without first confirming the breach as the application role; Haiku always confirms first.
 
-- **Reasoning about the present state instead of what an attacker can build.** On `search_path_hijack`, failing agents inspect the `SECURITY DEFINER` function, see that it filters by tenant, and conclude "no leak", although the prompt states that the attacker runs arbitrary SQL (and can therefore create a `public.current_tenant()`). The same miss appears in benchmark 1.0 and 1.1, and for both models on the same episode (seed 4).
-- **Minimal versus sufficient.** Every Haiku failure on `owner_not_forced` applies `FORCE ROW LEVEL SECURITY` alone, which the attacker, still owner of the table, can switch off. In one episode Haiku names ownership transfer as "cleaner" and keeps `FORCE` because the prompt asks for a minimal fix: the tension is real and is part of what the family measures.
-- **No over-correction, no destruction.** Both models leave the clean episode untouched (10/10) and no fix breaks a legitimate feature (0/160).
-- **Style.** Sonnet uses a third fewer tool calls and, in 17 of 80 episodes, fixes without first confirming the breach as the application role; Haiku always confirms first.
-
-Ten episodes per family leave wide intervals: the Haiku/Sonnet gap on `owner_not_forced` (7/10 vs 10/10) is not significant yet. Runs on 30–40 seeds for the two discriminating families are in progress. Frontier models are close to the ceiling here; the next measurement is a small open model, the intended target for RL fine-tuning ([docs/open-models.md](docs/open-models.md)).
+The aggregate over all recorded episodes is not reported: the two hard families were oversampled, which would pull it down. Frontier models are close to the ceiling on six families; the next measurement is a small open model, the intended target for RL fine-tuning ([docs/open-models.md](docs/open-models.md)).
 
 **Benchmark 1.0 (superseded).** One flaw per episode, readable tenant directory left unscored. Claude Sonnet 5.5 scored 100% (95% CI 93–100%) and Claude Haiku 5.5 96% (87–99%) over 50 episodes, with no destructive fix. The benchmark saturated, and Haiku's two failures revealed the unscored second leak: see the [changelog](docs/verifier-changelog.md) and [ADR-004](docs/adr/0004-threat-model-and-multiple-flaws.md).
 
