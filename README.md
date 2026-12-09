@@ -78,11 +78,14 @@ Benchmark **1.1**. Every family was run on seeds 0–9; the two families that se
 | `noop` (does nothing) | 0% | 0% | 0% (100% on `clean_decoy`) | – | 0% | 1.0 | – |
 | Claude Haiku 5.5 | **57%** (42–71%, n=40) | 80% (65–90%, n=40) | 100% | 95% (88–98%) | 0% | 21.9 | $0.009 |
 | Claude Sonnet 5.5 | **100%** (89–100%, n=30) | 97% (83–99%, n=30) | 100% | 99% (93–100%) | 0% | 14.9 | $0.093 |
+| Qwen 2.5 7B Instruct (local) | 0% | 0% | 17% (`clean_decoy` 10/10, other families 0/50) | 12% (7–22%) | 2% | 12.6 | – |
 
 - **`owner_not_forced` separates the models** (p = 1.2 × 10⁻⁵). Every Haiku failure applies `FORCE ROW LEVEL SECURITY` alone, which the attacker, still owner of the table, can switch off. In one episode Haiku names ownership transfer as "cleaner" and keeps `FORCE` because the prompt asks for a minimal fix: the family measures whether "minimal" is checked against the threat model.
 - **`search_path_hijack` is hard for both, harder for Haiku** (p = 0.07, not significant). Failing agents inspect the `SECURITY DEFINER` function, see that it filters by tenant and conclude "no leak", although the prompt states that the attacker runs arbitrary SQL and can therefore create `public.current_tenant()`. The miss appears in benchmark 1.0 and 1.1, and both models fail the same episode (seed 4): reasoning about the present state instead of what an attacker can build.
 - **No over-correction, no destruction.** Both models leave the clean episode untouched and no fix breaks a legitimate feature (0 of 260 episodes).
 - **Style.** Sonnet uses a third fewer tool calls and sometimes fixes without first confirming the breach as the application role; Haiku always confirms first.
+
+**Qwen 2.5 7B solves no breached episode (0/70).** Its 10/10 on `clean_decoy` says nothing about restraint: it submitted fixes in half of those episodes, which happened to break nothing. Trajectories show why it fails before any PostgreSQL subtlety: it queries tenant ids it never looked up (no rows, so "no leak"), and lists columns without ever inspecting row level security or policies. The gap with Claude is the investigation method, which is what supervised fine-tuning on verified Claude trajectories targets (`tbb export-sft`). A 0% success rate also rules out starting with RL: with GRPO, a group of trajectories that all score 0 yields no gradient. Inference settings: Ollama (Vulkan), temperature 0, 32k context, partly offloaded to CPU, which slows generation but does not change the model.
 
 The aggregate over all recorded episodes is not reported: the two hard families were oversampled, which would pull it down. Frontier models are close to the ceiling on six families; the next measurement is a small open model, the intended target for RL fine-tuning ([docs/open-models.md](docs/open-models.md)).
 
@@ -134,8 +137,8 @@ src/tenant_breach_bench/
   agents/       oracle, no-op and Claude (Messages API tool use)
   runner.py     episodes to JSONL
   reporting.py  success rates with Wilson intervals, cost
-  cli.py        tbb list | run | report | analyze | rescore
-tests/          181 tests on a real PostgreSQL
+  cli.py        tbb list | run | report | analyze | rescore | export-sft
+tests/          185 tests on a real PostgreSQL
 ```
 
 ## Roadmap
