@@ -155,6 +155,15 @@ class Episode:
         """Record free text produced by the agent (kept in trajectories)."""
         self.steps.append(Step(tool="assistant_text", arguments={}, observation=text))
 
+    def harness_event(self, text: str) -> None:
+        """Record something the harness did or observed (truncation, early stop).
+
+        Kept in trajectories under the pseudo-tool ``harness`` so that an episode
+        ending oddly can be explained afterwards. Not a tool call: it does not
+        consume the budget.
+        """
+        self.steps.append(Step(tool="harness", arguments={}, observation=text))
+
     def _dispatch(self, tool: str, args: dict[str, Any]) -> str:
         try:
             if tool == "inspect_as_owner":
