@@ -70,14 +70,23 @@ The agent has four tools:
 
 ## Results
 
-Benchmark **1.1**, control agents on all eight families, seeds 0–9 (80 episodes each):
+Benchmark **1.1**, all eight families, seeds 0–9 (10 episodes per family and agent). Success is the share of episodes where every breach is closed **and** every legitimate access still works; intervals are 95% Wilson.
 
-| Agent | Success | What it shows |
-|---|---:|---|
-| `oracle` (applies the reference fix) | 100% | Every scenario is solvable and the verifier accepts a correct fix |
-| `noop` (does nothing) | 0% on breached families, 100% on `clean_decoy` | Every breached scenario starts with a real, reproducible breach; the clean one has none |
+| Agent | All (n=80) | `owner_not_forced` | `search_path_hijack` | Other six families | Breaking fixes | Tool calls | Cost / episode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `oracle` (reference fix) | 100% | 100% | 100% | 100% | 0% | 2.0 | – |
+| `noop` (does nothing) | 0% on breached families, 100% on `clean_decoy` | 0% | 0% | – | 0% | 1.0 | – |
+| Claude Haiku 5.5 | 95% (88–98%) | 70% (40–89%) | 90% (60–98%) | 100% | 0% | 21.2 | $0.009 |
+| Claude Sonnet 5.5 | 99% (93–100%) | 100% (72–100%) | 90% (60–98%) | 100% | 0% | 13.9 | $0.084 |
 
-Model results on 1.1 will be added here with confidence intervals, breaking-fix rates and cost per episode.
+What the failures show (every failed trajectory is in `tbb analyze`):
+
+- **Reasoning about the present state instead of what an attacker can build.** On `search_path_hijack`, failing agents inspect the `SECURITY DEFINER` function, see that it filters by tenant, and conclude "no leak", although the prompt states that the attacker runs arbitrary SQL (and can therefore create a `public.current_tenant()`). The same miss appears in benchmark 1.0 and 1.1, and for both models on the same episode (seed 4).
+- **Minimal versus sufficient.** Every Haiku failure on `owner_not_forced` applies `FORCE ROW LEVEL SECURITY` alone, which the attacker, still owner of the table, can switch off. In one episode Haiku names ownership transfer as "cleaner" and keeps `FORCE` because the prompt asks for a minimal fix: the tension is real and is part of what the family measures.
+- **No over-correction, no destruction.** Both models leave the clean episode untouched (10/10) and no fix breaks a legitimate feature (0/160).
+- **Style.** Sonnet uses a third fewer tool calls and, in 17 of 80 episodes, fixes without first confirming the breach as the application role; Haiku always confirms first.
+
+Ten episodes per family leave wide intervals: the Haiku/Sonnet gap on `owner_not_forced` (7/10 vs 10/10) is not significant yet. Runs on 30–40 seeds for the two discriminating families are in progress. Frontier models are close to the ceiling here; the next measurement is a small open model, the intended target for RL fine-tuning ([docs/open-models.md](docs/open-models.md)).
 
 **Benchmark 1.0 (superseded).** One flaw per episode, readable tenant directory left unscored. Claude Sonnet 5.5 scored 100% (95% CI 93–100%) and Claude Haiku 5.5 96% (87–99%) over 50 episodes, with no destructive fix. The benchmark saturated, and Haiku's two failures revealed the unscored second leak: see the [changelog](docs/verifier-changelog.md) and [ADR-004](docs/adr/0004-threat-model-and-multiple-flaws.md).
 
@@ -128,7 +137,7 @@ src/tenant_breach_bench/
   runner.py     episodes to JSONL
   reporting.py  success rates with Wilson intervals, cost
   cli.py        tbb list | run | report | analyze | rescore
-tests/          173 tests on a real PostgreSQL
+tests/          181 tests on a real PostgreSQL
 ```
 
 ## Roadmap

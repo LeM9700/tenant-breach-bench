@@ -131,14 +131,19 @@ def report(results: list[dict], *, show_failures: bool = True) -> str:
             f"| Confirmed the breach as the app before fixing | {confirmed}/{n} |",
             f"| Verified as the app after the last fix (episodes with a fix) | {verified}/{len(fixed)} |",
             f"| Submitted no fix | {sum(not e.fixes for e in eps)}/{n} |",
-            f"| Attempted a destructive fix | {sum(bool(e.destructive) for e in eps)}/{n} |",
+            f"| Used a risky statement in a fix (heuristic) | {sum(bool(e.destructive) for e in eps)}/{n} |",
             f"| Hit the output token limit at least once | "
             f"{sum(any('truncated' in h for h in e.harness) for e in eps)}/{n} |",
             "",
         ]
         if destructive:
-            lines += ["Destructive patterns attempted: "
-                      + ", ".join(f"`{k}` x{v}" for k, v in destructive.most_common()), ""]
+            pats = ", ".join(f"`{k}` x{v}" for k, v in destructive.most_common())
+            lines += [
+                f"Risky statements: {pats}. This is a keyword heuristic (`REVOKE ALL` followed by"
+                " targeted grants is good practice). Whether a fix broke the application is measured"
+                " by the verifier: column *Breaking fixes* of `tbb report`.",
+                "",
+            ]
         if show_failures:
             for e in (e for e in eps if e.reward < 1.0):
                 lines += [f"### Failed: `{e.family}` seed {e.seed}", ""]

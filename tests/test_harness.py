@@ -227,7 +227,7 @@ def test_analysis_flags_destructive_fix_and_confirmation() -> None:
     b = describe(result)
     assert b.confirmed_before_fix and not b.verified_after_fix
     assert b.destructive == ("drop_table",)
-    assert "Attempted a destructive fix | 1/1" in report([result])
+    assert "Used a risky statement in a fix (heuristic) | 1/1" in report([result])
 
 
 def test_rescore_replays_committed_fixes_with_role_mapping(admin_dsn: str) -> None:
