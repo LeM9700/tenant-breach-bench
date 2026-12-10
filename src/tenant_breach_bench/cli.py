@@ -1,4 +1,4 @@
-"""Command line interface: ``tbb list``, ``run``, ``report``, ``analyze``, ``rescore``, ``export-sft``."""
+"""Command line interface of ``tbb``: ``list``, ``run``, ``report``, ``analyze``, ``rescore``, and more."""
 
 from __future__ import annotations
 
@@ -160,7 +160,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     print(behaviour_report(results, show_failures=not args.no_failures))
 
 
-def _parse_seeds(spec: str) -> set[int]:
+def _parse_seed_set(spec: str) -> set[int]:
     """Parse ``"100-119,200"`` into a set of seeds (empty string → empty set)."""
     seeds: set[int] = set()
     for part in filter(None, spec.split(",")):
@@ -177,7 +177,7 @@ def cmd_export_sft(args: argparse.Namespace) -> None:
     from tenant_breach_bench.export import select_for_sft, to_conversation
 
     results = [r for path in args.files for r in load_results(Path(path))]
-    excluded = _parse_seeds(args.exclude_seeds)
+    excluded = _parse_seed_set(args.exclude_seeds)
     kept = list(select_for_sft(results, exclude_seeds=excluded, version=BENCHMARK_VERSION))
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -190,6 +190,32 @@ def cmd_export_sft(args: argparse.Namespace) -> None:
         print(f"  {family:20} {n}")
     if excluded:
         print(f"Seeds held out for evaluation: {args.exclude_seeds}")
+
+
+def cmd_audit_sql(args: argparse.Namespace) -> None:
+    """List recorded tool calls that ended the harness transaction (rolled-back tools only)."""
+    from tenant_breach_bench.analysis import transaction_escapes
+
+    flagged = 0
+    total = 0
+    for path in args.files:
+        records = load_results(Path(path))
+        episodes = [r for r in records if isinstance(r, dict) and "steps" in r]
+        if len(episodes) < len(records):
+            # e.g. results/sft-train.jsonl (chat messages): not episode results.
+            print(f"{path}: skipped {len(records) - len(episodes)} line(s) that are not episode results")
+        for r in episodes:
+            total += 1
+            escapes = transaction_escapes(r)
+            if not escapes:
+                continue
+            flagged += 1
+            print(f"{path}: {r['family']} seed={r['seed']} reward={r['reward']:.0f}")
+            for tool, query in escapes:
+                print(f"    {tool}: {' '.join(query.split())[:160]}")
+    print(f"{flagged} of {total} episode(s) used transaction control in a rolled-back tool.")
+    if flagged:
+        sys.exit(1)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -240,6 +266,10 @@ def main(argv: list[str] | None = None) -> None:
     export.add_argument("--out", required=True, help="output JSONL (one conversation per line)")
     export.add_argument("--exclude-seeds", default="", help="seeds kept for evaluation, e.g. 100-119")
     export.set_defaults(func=cmd_export_sft)
+
+    audit = sub.add_parser("audit-sql", help="find recorded SQL that ended the harness transaction")
+    audit.add_argument("files", nargs="+")
+    audit.set_defaults(func=cmd_audit_sql)
 
     for p in (run, report):
         p.add_argument("--price-in", type=float, help="USD per million input tokens")
