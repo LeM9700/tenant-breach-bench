@@ -6,3 +6,4 @@ __pycache__/
 results/*.jsonl
 !results/.gitkeep
 .env
+mcp-server/target/

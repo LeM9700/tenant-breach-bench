@@ -48,3 +48,45 @@ jobs:
       - run: uv run pytest -q
       - name: Harness check (oracle must solve every episode)
         run: uv run tbb run --agent oracle --tier all --seeds 0-4 --out results/oracle.jsonl
+
+  mcp-server:
+    needs: lint
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          # Throwaway container reachable only from the runner: no password to store or leak.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TBB_ADMIN_DSN: postgresql://postgres@localhost:5432/postgres
+      TBB_SUITE: /tmp/tbb-suite.json
+    defaults:
+      run:
+        working-directory: mcp-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Export the suite the server is tested on
+        working-directory: .
+        run: |
+          uv sync
+          uv run tbb export-suite --tier all --seeds 0-4 --out "$TBB_SUITE"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mcp-server
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit and parity tests (every exported episode, against PostgreSQL)
+        run: cargo test --locked
