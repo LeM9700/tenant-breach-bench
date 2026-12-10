@@ -73,6 +73,8 @@ Three errors changed scores during the project. Each was found by looking at fai
 
 A fourth error affected analysis only: a keyword heuristic counted `REVOKE TRUNCATE` as a destructive `TRUNCATE`. Destructive behaviour is now measured by the verifier, and the heuristic is labelled as such.
 
+**Rolled-back tools that could commit.** This one changed no score and was not found through one: it surfaced while re-reading the sandbox line by line to port it to a Rust MCP server. `inspect_as_owner` and `query_as_app` run the agent's script in a transaction the harness rolls back, but the script is sent with PostgreSQL's simple query protocol, where a `COMMIT` or `ROLLBACK` in the middle ends that transaction and the statements after it are committed. An agent could apply a fix through the read-only tool without spending a fix attempt, and the application role could leave rows behind. Scripts are now parsed with PostgreSQL's own parser (libpg_query) and refused if a statement ends the transaction early. Auditing the 500 recorded episodes (`tbb audit-sql`) found two such calls, neither of them deliberate: a Qwen episode (`missing_with_check`, seed 2) committed the cross-tenant insert it was testing, which persisted during verification but did not change its reward of 0, since the breach was never fixed; a Haiku episode (`security_definer`, seed 9) ran `BEGIN; INSERT …; ROLLBACK; SELECT 1`, which wrote nothing and keeps its reward of 1. No Sonnet episode was affected. The published results stand.
+
 ## 4. Experimental setup
 
 - **Models.** Claude Haiku 5.5 and Claude Sonnet 5.5 through the Anthropic API, default sampling settings (temperature 1.0), 4,096 output tokens per call. Qwen 2.5 7B Instruct served locally by Ollama (Vulkan backend, AMD Radeon RX 6600, 8 GB), temperature 0, 32k context; part of the model was offloaded to the CPU, which slows generation without changing the model.
@@ -115,6 +117,7 @@ A fourth error affected analysis only: a keyword heuristic counted `REVOKE TRUNC
 - **Synthetic, small schemas.** Two tenants, a few tables, one or two flaws. Real databases are larger and noisier, which would make investigation harder and the 30-call budget tighter.
 - **Prompt effects.** "Minimal fix" in the prompts interacts with `owner_not_forced`, as described above.
 - **Models.** Two frontier models from one provider and one open model.
+- **A conservative transaction guard.** A script with a `ROLLBACK` before its last statement is refused even when what follows is harmless, as in the Haiku episode above; the agent gets an explicit error and can retry, but such a call costs one of its 30.
 
 ## 8. From evaluation to training
 
