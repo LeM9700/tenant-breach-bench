@@ -192,6 +192,25 @@ def cmd_export_sft(args: argparse.Namespace) -> None:
         print(f"Seeds held out for evaluation: {args.exclude_seeds}")
 
 
+def cmd_export_suite(args: argparse.Namespace) -> None:
+    """Write episodes as a JSON suite for other harnesses (the Rust MCP server)."""
+    from tenant_breach_bench.suite import build_suite
+
+    try:
+        families = families_in(args.tier) if args.families == "all" else args.families.split(",")
+    except ValueError as exc:
+        sys.exit(str(exc))
+    unknown = [f for f in families if f not in FAMILIES]
+    if unknown:
+        sys.exit(f"Unknown families: {unknown}. See `tbb list`.")
+    suite = build_suite(plan(families, _parse_seeds(args.seeds)))
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(suite, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    n = len(suite["episodes"])
+    print(f"{n} episode(s) written to {out}. It holds the answers: keep it from the agent.")
+
+
 def cmd_audit_sql(args: argparse.Namespace) -> None:
     """List recorded tool calls that ended the harness transaction (rolled-back tools only)."""
     from tenant_breach_bench.analysis import transaction_escapes
@@ -266,6 +285,13 @@ def main(argv: list[str] | None = None) -> None:
     export.add_argument("--out", required=True, help="output JSONL (one conversation per line)")
     export.add_argument("--exclude-seeds", default="", help="seeds kept for evaluation, e.g. 100-119")
     export.set_defaults(func=cmd_export_sft)
+
+    suite = sub.add_parser("export-suite", help="write episodes as JSON for the Rust MCP server")
+    suite.add_argument("--families", default="all", help="comma-separated, or 'all' (every family of --tier)")
+    suite.add_argument("--tier", default="all", choices=["core", "hard", "all"])
+    suite.add_argument("--seeds", default="0-9")
+    suite.add_argument("--out", required=True)
+    suite.set_defaults(func=cmd_export_suite)
 
     audit = sub.add_parser("audit-sql", help="find recorded SQL that ended the harness transaction")
     audit.add_argument("files", nargs="+")

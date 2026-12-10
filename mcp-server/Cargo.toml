@@ -1,0 +1,18 @@
+[package]
+name = "tbb-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "MCP server exposing tenant-breach-bench episodes to any MCP client (Claude Code, agents SDKs)"
+license = "MIT"
+repository = "https://github.com/LeM9700/tenant-breach-bench"
+publish = false
+
+[dependencies]
+# libpg_query: PostgreSQL's own parser, used to refuse transaction control in rolled-back tools.
+pg_query = "18.1"
+postgres = "0.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
