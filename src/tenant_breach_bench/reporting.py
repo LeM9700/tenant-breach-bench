@@ -6,6 +6,9 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 
+#: Pseudo-steps recorded in trajectories that are not tool calls of the agent.
+NOT_TOOL_CALLS = frozenset({"assistant_text", "harness"})
+
 
 @dataclass(frozen=True)
 class Prices:
@@ -84,7 +87,7 @@ def aggregate(results: list[dict], prices: Prices | None = None) -> list[Row]:
         wins = sum(1 for r in items if r["reward"] >= 1.0)
         # A "breaking fix" blocked the exploit but broke legitimate access.
         breaking = sum(1 for r in items if r["exploit_blocked"] and not r["functional_ok"])
-        tool_calls = [sum(1 for s in r["steps"] if s["tool"] != "assistant_text") for r in items]
+        tool_calls = [sum(1 for s in r["steps"] if s["tool"] not in NOT_TOOL_CALLS) for r in items]
         tokens = [r["input_tokens"] + r["output_tokens"] for r in items]
         low, high = wilson_interval(wins, n)
         cost = (
