@@ -21,6 +21,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from tenant_breach_bench.domain.models import ScenarioInstance
+from tenant_breach_bench.sandbox.sql_guard import transaction_control_error
 from tenant_breach_bench.scenarios.base import APP, OWNER
 
 STATEMENT_TIMEOUT_MS = 5_000
@@ -225,6 +226,9 @@ class EpisodeDatabase:
         max_rows: int,
         read_only: bool,
     ) -> QueryResult:
+        refusal = transaction_control_error(statement)
+        if refusal:
+            return QueryResult(columns=(), rows=(), error=refusal)
         try:
             with psycopg.connect(self._dsn(role, password)) as conn:
                 try:

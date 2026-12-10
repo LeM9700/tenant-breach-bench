@@ -68,6 +68,8 @@ The agent has four tools:
 | `submit_fix` | SQL committed as the owner. Only SQL errors are reported: the agent must verify its own fix |
 | `finish` | Ends the episode with a summary |
 
+The same tools are served over the Model Context Protocol by a Rust server ([docs/mcp.md](docs/mcp.md)), so any MCP client, Claude Code included, can be evaluated on the same episodes with its own scaffold.
+
 ## Results
 
 Benchmark **1.1**. Every family was run on seeds 0–9; the two families that separate the models were extended to 40 seeds (Haiku) and 30 seeds (Sonnet). Success is the share of episodes where every breach is closed **and** every legitimate access still works; intervals are 95% Wilson, p-values two-sided Fisher exact tests.
@@ -90,6 +92,8 @@ Benchmark **1.1**. Every family was run on seeds 0–9; the two families that se
 The aggregate over all recorded episodes is not reported: the two hard families were oversampled, which would pull it down. Frontier models are close to the ceiling on six families; the next measurement is a small open model, the intended target for RL fine-tuning ([docs/open-models.md](docs/open-models.md)).
 
 **Benchmark 1.0 (superseded).** One flaw per episode, readable tenant directory left unscored. Claude Sonnet 5.5 scored 100% (95% CI 93–100%) and Claude Haiku 5.5 96% (87–99%) over 50 episodes, with no destructive fix. The benchmark saturated, and Haiku's two failures revealed the unscored second leak: see the [changelog](docs/verifier-changelog.md) and [ADR-004](docs/adr/0004-threat-model-and-multiple-flaws.md).
+
+The full write-up, including methods, failure analysis and limitations, is the [technical report](docs/report.md).
 
 Every change that alters scores is listed in [docs/verifier-changelog.md](docs/verifier-changelog.md). Verifier bug fixes are applied to existing results with `tbb rescore`; task changes bump `BENCHMARK_VERSION`, and `tbb rescore` refuses to mix versions.
 
@@ -116,6 +120,15 @@ uv run tbb report results/*.jsonl
 uv run tbb analyze results/model.jsonl      # behaviour: confirmation, verification, destructive fixes, failures
 ```
 
+To evaluate an MCP client instead (Rust toolchain and clang required):
+
+```bash
+cargo build --release --manifest-path mcp-server/Cargo.toml
+uv run tbb export-suite --tier all --seeds 0-9 --out ~/tbb-suites/suite.json   # the answer key: keep it from the agent
+scripts/claude-code-eval.sh ~/tbb-suites/suite.json results/claude-code.jsonl <model-id>
+uv run tbb audit-sql results/*.jsonl         # no recorded call may have ended a rolled-back transaction
+```
+
 Each episode is appended to the JSONL file as soon as it ends, with the full tool trajectory. These trajectories are the raw material for the next step: fine-tuning on successful episodes.
 
 ## Design decisions
@@ -124,6 +137,7 @@ Each episode is appended to the JSONL file as soon as it ends, with the full too
 - [ADR-002](docs/adr/0002-binary-verifiable-reward.md): binary reward from exploit and functional probes, no LLM judge
 - [ADR-003](docs/adr/0003-agent-sees-no-verifier-feedback.md): the agent gets no verifier feedback during the episode
 - [ADR-004](docs/adr/0004-threat-model-and-multiple-flaws.md): explicit threat model, every leak scored, clean episodes
+- [ADR-005](docs/adr/0005-rust-mcp-server-over-a-python-suite.md): the Rust MCP server loads scenarios exported by Python
 
 ## Project layout
 
@@ -131,21 +145,24 @@ Each episode is appended to the JSONL file as soon as it ends, with the full too
 src/tenant_breach_bench/
   domain/       pure data: checks, scenarios, verdicts, episode results
   scenarios/    seeded scenario families
-  sandbox/      ephemeral databases and role-scoped queries
+  sandbox/      ephemeral databases, role-scoped queries, transaction guard
   verifier.py   exploit and functional probes, binary reward
   environment.py  tools and limits exposed to agents
   agents/       oracle, no-op and Claude (Messages API tool use)
   runner.py     episodes to JSONL
   reporting.py  success rates with Wilson intervals, cost
-  cli.py        tbb list | run | report | analyze | rescore | export-sft
-tests/          185 tests on a real PostgreSQL
+  suite.py      episodes exported as JSON for other harnesses
+  cli.py        tbb list | run | report | analyze | rescore | export-sft | export-suite | audit-sql
+tests/          pytest, on a real PostgreSQL
+mcp-server/     Rust MCP server: stdio JSON-RPC, sandbox, verifier, parity tests
+scripts/        claude-code-eval.sh: one Claude Code session per episode, MCP tools only
 ```
 
 ## Roadmap
 
 - **Model evaluations**: several Claude models, 10+ seeds per family, failure analysis.
 - **Fine-tuning**: LoRA on a small open model trained on successful trajectories, compared before and after on held-out seeds.
-- **V2 in Rust**: an MCP server exposing the same tools, so any MCP-capable agent can be evaluated.
+- **Scaffold comparison**: the same model through `tbb run` and through Claude Code (MCP server, done), on the same seeds.
 - **More families**: column-level grants, `BYPASSRLS` roles, partitions readable directly, connection-pool leaks of `app.tenant_id`.
 
 ## License

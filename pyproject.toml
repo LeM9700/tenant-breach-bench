@@ -9,6 +9,7 @@ authors = [{ name = "Malik El Boazzati" }]
 dependencies = [
     "psycopg[binary]>=3.2",
     "anthropic>=0.40",
+    "pglast>=7.0",
 ]
 
 [project.optional-dependencies]

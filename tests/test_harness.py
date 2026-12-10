@@ -156,6 +156,14 @@ def test_report_table_has_all_row_and_costs() -> None:
     assert "**ALL**" in to_markdown(rows)
 
 
+def test_harness_events_and_text_are_not_counted_as_tool_calls() -> None:
+    tools = ["assistant_text", "inspect_as_owner", "harness", "finish"]
+    steps = [{"tool": t} for t in tools]
+    result = {"agent": "m", "family": "a", "reward": 1.0, "exploit_blocked": True, "functional_ok": True,
+              "steps": steps, "input_tokens": 0, "output_tokens": 0, "error": None}
+    assert next(r for r in aggregate([result]) if r.family == "a").mean_tool_calls == 2.0
+
+
 # ---------------------------------------------------------------- robustness
 
 

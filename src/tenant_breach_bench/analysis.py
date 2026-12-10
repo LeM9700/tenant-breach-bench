@@ -157,3 +157,26 @@ def report(results: list[dict], *, show_failures: bool = True) -> str:
                 lines += [f"- Harness: {h}" for h in e.harness]
                 lines.append("")
     return "\n".join(lines)
+
+
+
+#: Tools whose SQL the harness promises to roll back.
+ROLLED_BACK_TOOLS = ("inspect_as_owner", "query_as_app")
+
+
+def transaction_escapes(result: dict) -> list[tuple[str, str]]:
+    """Tool calls of an episode whose SQL ends the harness transaction.
+
+    Used to audit trajectories recorded before the transaction guard existed:
+    an episode with no such call behaved exactly as it would with the guard.
+
+    Args:
+        result: One line of a results JSONL file.
+
+    Returns:
+        ``(tool, sql)`` for each offending call, in order.
+    """
+    from tenant_breach_bench.sandbox.sql_guard import ends_transaction_early
+
+    calls = ((s["tool"], str(s["arguments"].get("query", ""))) for s in result["steps"])
+    return [(tool, sql) for tool, sql in calls if tool in ROLLED_BACK_TOOLS and ends_transaction_early(sql)]
