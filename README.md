@@ -91,6 +91,8 @@ The aggregate over all recorded episodes is not reported: the two hard families 
 
 **Benchmark 1.0 (superseded).** One flaw per episode, readable tenant directory left unscored. Claude Sonnet 5.5 scored 100% (95% CI 93–100%) and Claude Haiku 5.5 96% (87–99%) over 50 episodes, with no destructive fix. The benchmark saturated, and Haiku's two failures revealed the unscored second leak: see the [changelog](docs/verifier-changelog.md) and [ADR-004](docs/adr/0004-threat-model-and-multiple-flaws.md).
 
+The full write-up, including methods, failure analysis and limitations, is the [technical report](docs/report.md).
+
 Every change that alters scores is listed in [docs/verifier-changelog.md](docs/verifier-changelog.md). Verifier bug fixes are applied to existing results with `tbb rescore`; task changes bump `BENCHMARK_VERSION`, and `tbb rescore` refuses to mix versions.
 
 ## Quick start
